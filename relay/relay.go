@@ -1,0 +1,430 @@
+package main
+
+import (
+	"bufio"
+	"crypto/rand"
+	"crypto/tls"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"math/big"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
+)
+
+const frameLimit = 32 * 1024
+
+type endpoint struct {
+	net.Conn
+	reader *bufio.Reader
+}
+
+func (e *endpoint) write(line string) error {
+	e.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	_, err := io.WriteString(e.Conn, line+"\n")
+	e.SetWriteDeadline(time.Time{})
+	return err
+}
+
+func (e *endpoint) abort() {
+	if secure, ok := e.Conn.(*tls.Conn); ok {
+		secure.NetConn().Close()
+		return
+	}
+	e.Close()
+}
+
+type share struct {
+	id         string
+	index      string
+	keyID      int64
+	host       string
+	invitation string
+	startedAt  string
+	control    *endpoint
+	writeMu    sync.Mutex
+	tunnels    map[string]*tunnel
+}
+
+type tunnel struct {
+	id        string
+	token     string
+	share     *share
+	viewer    *endpoint
+	host      *endpoint
+	attached  chan struct{}
+	startedAt string
+	reason    string
+	toHost    atomic.Int64
+	toViewer  atomic.Int64
+}
+
+type attemptWindow struct {
+	count int
+	until time.Time
+}
+
+type relay struct {
+	store    *store
+	mu       sync.Mutex
+	shares   map[string]*share
+	offers   map[string]*tunnel
+	attempts map[string]attemptWindow
+}
+
+func newRelay(db *store) *relay {
+	return &relay{store: db, shares: make(map[string]*share), offers: make(map[string]*tunnel),
+		attempts: make(map[string]attemptWindow)}
+}
+
+func pairIndex(keyID int64, code string) string {
+	return strconv.FormatInt(keyID, 10) + ":" + code
+}
+
+func (r *relay) serve(listener net.Listener) error {
+	for {
+		conn, err := listener.Accept()
+		if err != nil {
+			return err
+		}
+		go r.handle(&endpoint{Conn: conn, reader: bufio.NewReaderSize(conn, frameLimit)})
+	}
+}
+
+func (r *relay) handle(peer *endpoint) {
+	transferred := false
+	defer func() {
+		if !transferred {
+			peer.abort()
+		}
+	}()
+	peer.SetDeadline(time.Now().Add(10 * time.Second))
+	line, err := peer.reader.ReadSlice('\n')
+	if err != nil {
+		return
+	}
+	fields := strings.Fields(string(line))
+	peer.SetDeadline(time.Time{})
+	if len(fields) < 2 || fields[0] != "RD1" {
+		peer.write("ERR protocol")
+		return
+	}
+	switch {
+	case fields[1] == "REGISTER" && len(fields) == 5:
+		r.register(peer, fields[2], fields[3], fields[4])
+	case fields[1] == "JOIN" && len(fields) == 4:
+		r.join(peer, fields[2], fields[3])
+	case fields[1] == "ATTACH" && len(fields) == 3:
+		transferred = r.attach(peer, fields[2])
+	default:
+		peer.write("ERR protocol")
+	}
+}
+
+func (r *relay) register(peer *endpoint, key, hostField, invitationField string) {
+	host, hostErr := base64.RawURLEncoding.DecodeString(hostField)
+	invite, inviteErr := base64.RawURLEncoding.DecodeString(invitationField)
+	if hostErr != nil || inviteErr != nil || len(host) < 1 || len(host) > 128 ||
+		!utf8.Valid(host) || len(invite) == 0 || !utf8.Valid(invite) {
+		peer.write("ERR protocol")
+		return
+	}
+	id, err := randomToken(12)
+	if err != nil {
+		peer.write("ERR unavailable")
+		return
+	}
+	registered := &share{id: id, host: string(host), invitation: invitationField, startedAt: timestamp(),
+		control: peer, tunnels: make(map[string]*tunnel)}
+	registered.writeMu.Lock()
+	r.mu.Lock()
+	registered.keyID, err = r.store.authenticate(key)
+	if err != nil {
+		r.mu.Unlock()
+		registered.writeMu.Unlock()
+		reportAuthError(peer, err)
+		return
+	}
+	var code string
+	for tries := 0; tries < 10; tries++ {
+		number, randomErr := rand.Int(rand.Reader, big.NewInt(100000000))
+		if randomErr != nil {
+			break
+		}
+		candidate := fmt.Sprintf("%08d", number.Int64())
+		index := pairIndex(registered.keyID, candidate)
+		if r.shares[index] == nil {
+			code, registered.index = candidate, index
+			r.shares[index] = registered
+			break
+		}
+	}
+	r.mu.Unlock()
+	if code == "" {
+		registered.writeMu.Unlock()
+		peer.write("ERR unavailable")
+		return
+	}
+	defer r.stopShare(registered, "host_stopped")
+	err = peer.write("OK " + code)
+	registered.writeMu.Unlock()
+	if err != nil {
+		return
+	}
+	for {
+		peer.SetReadDeadline(time.Now().Add(75 * time.Second))
+		line, err := peer.reader.ReadSlice('\n')
+		if err != nil || strings.TrimSpace(string(line)) != "PING" {
+			return
+		}
+	}
+}
+
+func reportAuthError(peer *endpoint, err error) {
+	if databaseError(err) {
+		log.Printf("authenticate: %v", err)
+		peer.write("ERR unavailable")
+		return
+	}
+	peer.write("ERR key")
+}
+
+func (r *relay) join(peer *endpoint, key, code string) {
+	token, err := randomToken(24)
+	if err != nil {
+		peer.write("ERR unavailable")
+		return
+	}
+	id, err := randomToken(12)
+	if err != nil {
+		peer.write("ERR unavailable")
+		return
+	}
+	r.mu.Lock()
+	ip, _, _ := net.SplitHostPort(peer.RemoteAddr().String())
+	if !r.allowAttempt(ip) {
+		r.mu.Unlock()
+		peer.write("ERR rate")
+		return
+	}
+	keyID, err := r.store.authenticate(key)
+	if err != nil {
+		r.mu.Unlock()
+		reportAuthError(peer, err)
+		return
+	}
+	registered := r.shares[pairIndex(keyID, code)]
+	if registered == nil {
+		r.mu.Unlock()
+		peer.write("ERR code")
+		return
+	}
+	if len(registered.tunnels) >= 8 {
+		r.mu.Unlock()
+		peer.write("ERR full")
+		return
+	}
+	current := &tunnel{id: id, token: token, share: registered, viewer: peer,
+		attached: make(chan struct{}), startedAt: timestamp()}
+	r.offers[token], registered.tunnels[id] = current, current
+	r.mu.Unlock()
+	defer r.finishTunnel(current)
+
+	registered.writeMu.Lock()
+	err = registered.control.write("OFFER " + token)
+	registered.writeMu.Unlock()
+	if err != nil {
+		peer.write("ERR offline")
+		r.stopShare(registered, "host_offline")
+		return
+	}
+	timer := time.NewTimer(12 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-current.attached:
+	case <-timer.C:
+		peer.write("ERR timeout")
+		return
+	}
+	r.mu.Lock()
+	host, reason := current.host, current.reason
+	r.mu.Unlock()
+	if host == nil || reason != "" {
+		return
+	}
+	if peer.write("OK "+registered.invitation) != nil {
+		return
+	}
+	current.copy()
+}
+
+func (r *relay) allowAttempt(ip string) bool {
+	now := time.Now()
+	for address, window := range r.attempts {
+		if !now.Before(window.until) {
+			delete(r.attempts, address)
+		}
+	}
+	window, found := r.attempts[ip]
+	if !found {
+		window.until = now.Add(time.Minute)
+	}
+	if window.count >= 30 {
+		return false
+	}
+	window.count++
+	r.attempts[ip] = window
+	return true
+}
+
+func (r *relay) attach(peer *endpoint, token string) bool {
+	r.mu.Lock()
+	current := r.offers[token]
+	delete(r.offers, token)
+	if current != nil {
+		current.host = peer
+	}
+	r.mu.Unlock()
+	if current == nil {
+		peer.write("ERR offer")
+		return false
+	}
+	if peer.write("OK") != nil {
+		r.mu.Lock()
+		current.reason = "host_attach_failed"
+		r.mu.Unlock()
+	}
+	close(current.attached)
+	return true
+}
+
+type meteredWriter struct {
+	dst   io.Writer
+	count *atomic.Int64
+}
+
+func (w meteredWriter) Write(data []byte) (int, error) {
+	count, err := w.dst.Write(data)
+	w.count.Add(int64(count))
+	return count, err
+}
+
+func (t *tunnel) copy() {
+	done := make(chan struct{}, 2)
+	go func() {
+		io.Copy(meteredWriter{dst: t.host, count: &t.toHost}, t.viewer.reader)
+		done <- struct{}{}
+	}()
+	go func() {
+		io.Copy(meteredWriter{dst: t.viewer, count: &t.toViewer}, t.host.reader)
+		done <- struct{}{}
+	}()
+	<-done
+	t.viewer.abort()
+	t.host.abort()
+	<-done
+}
+
+func (r *relay) finishTunnel(t *tunnel) {
+	r.mu.Lock()
+	delete(r.offers, t.token)
+	delete(t.share.tunnels, t.id)
+	host, reason := t.host, t.reason
+	r.mu.Unlock()
+	if host == nil {
+		return
+	}
+	host.abort()
+	if reason == "" {
+		reason = "connection_closed"
+	}
+	if err := r.store.record(usage{Session: t.id, KeyID: t.share.keyID, Host: t.share.host, StartedAt: t.startedAt,
+		EndedAt: timestamp(), ToHost: t.toHost.Load(), ToViewer: t.toViewer.Load(), Reason: reason}); err != nil {
+		log.Printf("record session %s: %v", t.id, err)
+	}
+}
+
+func (r *relay) stopLocked(s *share, reason string) {
+	if r.shares[s.index] != s {
+		return
+	}
+	delete(r.shares, s.index)
+	s.control.abort()
+	for _, t := range s.tunnels {
+		delete(r.offers, t.token)
+		t.reason = reason
+		t.viewer.abort()
+		if t.host != nil {
+			t.host.abort()
+		} else {
+			close(t.attached)
+		}
+	}
+}
+
+func (r *relay) stopShare(s *share, reason string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stopLocked(s, reason)
+}
+
+func (r *relay) stop(id string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, s := range r.shares {
+		if s.id == id {
+			r.stopLocked(s, "admin_stopped")
+			return nil
+		}
+	}
+	return errors.New("share not found")
+}
+
+func (r *relay) revoke(id int64) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.store.revoke(id); err != nil {
+		return err
+	}
+	for _, s := range r.shares {
+		if s.keyID == id {
+			r.stopLocked(s, "key_revoked")
+		}
+	}
+	return nil
+}
+
+type liveShare struct {
+	ID        string `json:"id"`
+	KeyID     int64  `json:"keyId"`
+	Host      string `json:"host"`
+	StartedAt string `json:"startedAt"`
+	Viewers   int    `json:"viewers"`
+	ToHost    int64  `json:"toHost"`
+	ToViewer  int64  `json:"toViewer"`
+}
+
+func (r *relay) live() []liveShare {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	result := []liveShare{}
+	for _, s := range r.shares {
+		item := liveShare{ID: s.id, KeyID: s.keyID, Host: s.host, StartedAt: s.startedAt}
+		for _, t := range s.tunnels {
+			if t.host != nil {
+				item.Viewers++
+			}
+			item.ToHost += t.toHost.Load()
+			item.ToViewer += t.toViewer.Load()
+		}
+		result = append(result, item)
+	}
+	return result
+}

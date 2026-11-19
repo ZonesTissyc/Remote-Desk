@@ -1,0 +1,27 @@
+cmake_minimum_required(VERSION 3.21)
+project(RemoteDesk LANGUAGES CXX RC)
+
+function(add_remote_desk target)
+    add_executable(${target} WIN32
+        src/main.cpp src/connection.cpp src/relaystream.cpp src/screen.cpp src/preferences.cpp src/strings.rc
+    )
+    target_compile_features(${target} PRIVATE cxx_std_17)
+    target_compile_definitions(${target} PRIVATE
+        UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN SECURITY_WIN32 WINVER=0x0601 _WIN32_WINNT=0x0601
+    )
+    target_link_libraries(${target} PRIVATE
+        gdiplus comctl32 dwmapi ole32 oleaut32 ws2_32 secur32 crypt32 advapi32
+    )
+
+    if(MSVC)
+        target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/utf-8> $<$<COMPILE_LANGUAGE:CXX>:/W4>)
+        target_link_options(${target} PRIVATE /SUBSYSTEM:WINDOWS,6.01)
+        set_property(TARGET ${target} PROPERTY
+            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+        )
+    endif()
+endfunction()
+
+add_remote_desk(RemoteDesk)
+add_remote_desk(RemoteDeskHost)
+target_compile_definitions(RemoteDeskHost PRIVATE REMOTE_DESK_HOST)

@@ -1,0 +1,142 @@
+# 架构与协议
+
+## 三端职责
+
+| 部分 | 主要实现 | 职责 |
+| --- | --- | --- |
+| 主控端 | `desktop/src/main.cpp`、`screen.cpp`、`connection.cpp` | Win32 配对界面、RDP Viewer 容器、本地回环监听、TLS 中继 |
+| 被控端 | 同一套桌面源码，通过 `REMOTE_DESK_HOST` 构建角色 | 桌面共享、连接登记、按实际监听地址接入 RDP、分配键鼠权限 |
+| Go 中转 | `relay.go`、`main.go` | TLS 接入、Key 校验、配对码路由、独立隧道和字节计数 |
+| Web 后台 | `web/src/App.vue`、`admin.go`、`store.go` | 浏览器管理界面、HTTPS API、Key 和用量持久化 |
+
+`relaystream.cpp` 管理 Windows TCP 和 Schannel TLS 流。`preferences.cpp` 管理两种桌面角色各自的设置，API Key 通过 DPAPI 保存。`strings.rc` 保存主要 UI 文案。
+
+## 连接流程
+
+```mermaid
+sequenceDiagram
+    participant C as 主控端
+    participant G as Go 中转
+    participant S as 被控端
+    S->>S: 用户点击允许控制，开启桌面共享
+    S->>G: TLS REGISTER，携带 Key、主机名和 invitation
+    G-->>S: OK，返回 8 位配对码
+    loop 共享在线
+        S->>G: PING
+    end
+    C->>G: TLS JOIN，携带同一 Key 和配对码
+    G-->>S: OFFER，一次性接入凭证
+    S->>S: 接到 invitation 内的本机 IPv4 监听口
+    S->>G: 新建 TLS ATTACH 连接
+    G-->>S: OK
+    G-->>C: OK，返回 invitation
+    C->>C: invitation 地址改为本机回环监听，Viewer Connect
+    C->>G: 主控数据隧道
+    G->>S: 被控数据隧道
+    S->>S: RDP 组件输出画面并处理键鼠
+```
+
+被控端登记用一条控制连接，每个主控另有一组独立的数据连接。主控的 Viewer 连接自己进程建立的回环端口，被控端的数据泵连接到系统 invitation 提供的实际监听地址。Windows 组件负责桌面编码、解码及键鼠处理。
+
+Go 按主控建立独立双向数据泵。多个主控各自进行 RDP 会话协商，共享同一个被控端桌面共享对象。每条数据隧道关闭时，关闭相应的两端连接并记录用量。
+
+## 握手格式
+
+当前协议版本为 `RD1`。所有外部连接先建立 TLS，再交换以 LF 换行结束的文本行。字段用空白分隔。主机名和 invitation 先用 UTF-8 编码，再做不带填充的 Base64URL 编码。
+
+下面的尖括号字段表示占位符。
+
+```text
+被控登记连接 -> 中转
+RD1 REGISTER <api-key> <hostname-base64url> <invitation-base64url>
+
+中转 -> 被控登记连接
+OK <pair-code>
+
+被控登记连接 -> 中转
+PING
+
+主控连接 -> 中转
+RD1 JOIN <api-key> <pair-code>
+
+中转 -> 被控登记连接
+OFFER <one-time-token>
+
+被控数据连接 -> 中转
+RD1 ATTACH <one-time-token>
+
+中转 -> 被控数据连接
+OK
+
+中转 -> 主控连接
+OK <invitation-base64url>
+```
+
+两个数据连接收到成功响应后进入双向字节转发，后续字节按原顺序传递。读取握手时已经缓存的后续数据也进入转发。RDP 内容由两端解析，Go 在转发阶段统计方向字节数。
+
+### 凭证和配对
+
+- API Key 由 32 字节随机数编码后加 `rd_` 前缀，数据库保存其 SHA-256 哈希。
+- 配对表索引由 Key ID 和配对码共同组成。同码只在相应 Key 范围内查找。
+- 配对码是 8 位十进制数，可能包含前导零，使用字符串处理。
+- OFFER 凭证由 24 字节随机数生成。中转从待接入表取出后即移除，重复 ATTACH 会失败。
+- 每次共享最多 8 条正在配对或已接入的主控隧道，RDP invitation 也设置了 8 人上限。
+
+### 时限和限制
+
+| 环节 | 当前值 |
+| --- | --- |
+| 中转首行握手读取 | 10 秒 |
+| 中转响应写入 | 5 秒 |
+| 主控等待被控 ATTACH | 12 秒 |
+| 被控控制连接心跳 | 每 25 秒发送 PING |
+| 中转控制连接读取期限 | 每收到心跳后更新为 75 秒 |
+| 主控等待本地 Viewer 接入 | 约 20 秒，允许取消 |
+| 首行读取缓冲区 | 32 KiB |
+| JOIN 尝试 | 每来源 IP 每分钟 30 次，包含成功尝试 |
+| 后台登录尝试 | 独立计数，每来源 IP 每分钟 30 次 |
+
+REGISTER 的主机名解码后须为有效 UTF-8，长度 1 至 128 字节。服务端校验 invitation 为非空有效 UTF-8，桌面端再解释其内容。
+
+### 失败响应
+
+```text
+ERR <reason>
+```
+
+| reason | 含义 |
+| --- | --- |
+| `protocol` | 消息格式或字段不符合约定 |
+| `key` | Key 无效或已撤销 |
+| `code` | 相应 Key 下找不到配对码 |
+| `rate` | JOIN 次数达到限制 |
+| `full` | 已达共享连接上限 |
+| `offline` | 通知被控端失败 |
+| `timeout` | 等待数据接入超时 |
+| `offer` | 一次性凭证不存在或已经使用 |
+| `unavailable` | 随机数生成或数据库等服务内部操作失败 |
+
+## Web 管理 API
+
+API 位于后台 HTTPS 入口，路径前缀为 `/api/admin/`。请求和有内容的响应使用 JSON，成功的删除和登录、退出返回 204。接口所需字段和列表格式以 `admin.go`、`store.go` 为准。
+
+| 方法 | 路径 | 输入 | 结果 |
+| --- | --- | --- | --- |
+| POST | `login` | `{"user":"admin","password":"…"}` | 设置登录 Cookie |
+| POST | `logout` | 空 | 清除当前登录 |
+| GET | `keys` | 空 | Key 元数据列表 |
+| POST | `keys` | `{"name":"测试组"}` | 201，返回元数据和一次性的 `token` |
+| DELETE | `keys/{id}` | Key 数字 ID | 撤销并关闭其下共享 |
+| GET | `shares` | 空 | 在线共享列表 |
+| DELETE | `shares/{id}` | 共享字符串 ID | 结束相应共享 |
+| GET | `usage` | `key`、`from`、`through` 查询参数，均可省略 | 历史隧道记录，最多 200 条 |
+
+`key` 为正整数 Key ID，日期为 `YYYY-MM-DD`。未登录访问受保护接口返回 401，跨来源修改请求的 Origin 不匹配时返回 403，后台登录限流返回 429。
+
+Cookie 名为 `remote_desk_admin`，路径为 `/api/admin/`，设置 Secure、HttpOnly、SameSite=Strict，服务端内存有效期为 8 小时。前端和 API 在同一 HTTPS 源上使用。
+
+## 持久化和字节口径
+
+SQLite 建立 `api_keys` 和 `usage` 两张表，开启 WAL，连接池最大连接数为 1。在线共享、待接入表、限流窗口和登录态都保存在进程内存。
+
+`usage` 的 `toHost` 和 `toViewer` 是单条隧道成功写向被控、主控的应用数据字节。在线列表汇总当前仍挂在共享下的隧道。历史记录按隧道退出写入，累计全周期用量时需同时考虑历史和当前隧道，避免重复统计。

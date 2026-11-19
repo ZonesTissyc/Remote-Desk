@@ -1,0 +1,42 @@
+:root {
+  color: #202631;
+  background: #f6f7f9;
+  font: 14px/1.55 "Inter", "Microsoft YaHei UI", system-ui, sans-serif;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+.shell { max-width: 1180px; margin-inline: auto; padding-inline: 28px; }
+.header { background: #fff; border-bottom: 1px solid #e0e4eb; }
+.header-content { min-height: 56px; display: flex; align-items: center; gap: 18px; }
+.header strong { font-size: 16px; }
+.header span { color: #586579; }
+.logout { margin-left: auto; }
+.navigation { display: flex; gap: 28px; border-bottom: 1px solid #dce1e9; }
+.navigation button { border: 0; border-bottom: 2px solid transparent; background: transparent; padding: 15px 0; border-radius: 0; }
+.navigation button[aria-current] { border-bottom-color: #284f9b; color: #284f9b; font-weight: 600; }
+h1 { font-size: 22px; font-weight: 600; margin: 26px 0 18px; }
+.toolbar, .secret { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin-bottom: 16px; }
+label { display: grid; gap: 5px; font-weight: 500; }
+input, select, button { font: inherit; color: inherit; min-height: 36px; border: 1px solid #bfc8d6; border-radius: 4px; background: #fff; padding: 5px 10px; }
+button { cursor: pointer; }
+button:disabled { cursor: default; opacity: .65; }
+button:not(:disabled):hover { border-color: #284f9b; }
+.primary { color: #fff; background: #284f9b; border-color: #284f9b; padding-inline: 16px; }
+.primary:not(:disabled):hover { background: #22448b; }
+.link { border: 0; background: transparent; color: #284f9b; padding: 0; }
+.sign-in { max-width: 345px; margin: 52px auto; display: grid; gap: 13px; }
+.sign-in h1 { margin-top: 0; }
+.sign-in button { justify-self: start; }
+.secret { background: #eaf0fa; border: 1px solid #cbd8ed; padding: 12px; border-radius: 4px; }
+.secret label { flex: 1; min-width: 200px; }
+.secret input { font-family: monospace; width: 100%; }
+.table-wrap { overflow: auto; }
+table { width: 100%; background: #fff; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid #e0e4eb; }
+th { color: #475469; background: #edf0f4; font-weight: 600; white-space: nowrap; }
+.no-data { padding: 20px 12px; color: #586579; }
+.error { color: #a72827; }
+@media (max-width: 600px) {
+  .shell { padding-inline: 15px; }
+  .navigation { gap: 16px; }
+}

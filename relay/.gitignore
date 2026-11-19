@@ -1,0 +1,6 @@
+/build/
+/web/node_modules/
+/web/dist/
+/relay.json
+/*.sqlite*
+/certificates/
