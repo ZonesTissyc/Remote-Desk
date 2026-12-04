@@ -11,11 +11,24 @@
 #include <security.h>
 
 #include <atomic>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
 namespace rd
 {
+
+class RDKcpSocket;
+
+constexpr wchar_t TLS_UNTRUSTED[] = L"TLS 0x80090325";
+constexpr wchar_t TLS_PIN_MISMATCH[] = L"TLS fingerprint";
+
+enum class RDTransport
+{
+	Tcp,
+	Kcp
+};
 
 class RDSocket
 {
@@ -27,6 +40,7 @@ public:
 	bool acceptOne(const std::atomic<bool> &cancelled, RDSocket &peer) const;
 	bool write(const char *data, int count) const;
 	int read(char *buffer, int count) const;
+	unsigned long relayLatencyMilliseconds() const;
 	void setReadTimeout(DWORD milliseconds) const;
 	void cancel() const;
 
@@ -39,25 +53,41 @@ private:
 class RDTlsStream
 {
 public:
-	RDTlsStream() = default;
+	explicit RDTlsStream(RDTransport transport = RDTransport::Tcp);
 	~RDTlsStream();
 	bool connectTo(const std::wstring &address, const std::wstring &pin, std::wstring &error);
+	static std::wstring ReadPeerFingerprint(const std::wstring &address, RDTransport transport);
 	bool write(const char *data, int count);
 	bool writeLine(const std::string &line);
 	int read(char *data, int capacity);
 	bool readLine(std::string &line);
+	int readData(char *data, int capacity);
+	bool writeData(const char *data, int count);
+	unsigned long relayLatencyMilliseconds() const;
+	void endData();
+	void setDataTimeout() const;
 	void setReadTimeout(DWORD milliseconds) const;
 	void cancel() const;
 
 private:
 	RDTlsStream(const RDTlsStream &) = delete;
 	RDTlsStream &operator=(const RDTlsStream &) = delete;
+	bool connectTransport(const std::wstring &address, std::wstring &host);
 	SECURITY_STATUS handshake(const std::wstring &host, bool pinned);
+	bool readPeerDigest(BYTE *digest, DWORD size);
 	bool verifyPin(const std::wstring &pin);
 	bool readEncrypted();
 	bool decrypt();
+	bool readExact(char *data, int count);
+	bool writeFrame(const char *data, int count);
+	bool writeEncrypted(const char *data, int count, bool closing);
+	bool writeRaw(const char *data, int count, bool closing);
 
 	RDSocket m_socket;
+	std::unique_ptr<RDKcpSocket> m_kcp;
+	std::mutex m_dataWriteMutex;
+	bool m_dataEnded = false;
+	int m_dataRemaining = 0;
 	CredHandle m_credentials{};
 	CtxtHandle m_context{};
 	bool m_hasCredentials = false;

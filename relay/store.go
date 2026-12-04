@@ -54,12 +54,27 @@ func openStore(path string) (*store, error) {
 			to_viewer INTEGER NOT NULL, reason TEXT NOT NULL
 		);
 		CREATE INDEX IF NOT EXISTS usage_key_time ON usage(key_id, started_at);
+		CREATE TABLE IF NOT EXISTS relay_settings (
+			name TEXT PRIMARY KEY, value TEXT NOT NULL
+		);
+		INSERT OR IGNORE INTO relay_settings(name, value) VALUES ('transport', 'tcp');
 	`)
 	if err != nil {
 		db.Close()
 		return nil, err
 	}
 	return &store{db: db}, nil
+}
+
+func (s *store) transport() (transportMode, error) {
+	var mode transportMode
+	err := s.db.QueryRow(`SELECT value FROM relay_settings WHERE name = 'transport'`).Scan(&mode)
+	return mode, err
+}
+
+func (s *store) setTransport(mode transportMode) error {
+	_, err := s.db.Exec(`UPDATE relay_settings SET value = ? WHERE name = 'transport'`, mode)
+	return err
 }
 
 func randomToken(size int) (string, error) {

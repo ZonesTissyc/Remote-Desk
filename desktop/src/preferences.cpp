@@ -17,6 +17,22 @@ const wchar_t *PreferencesPath(bool host)
 	return host ? L"Software\\RemoteDesk\\Host" : L"Software\\RemoteDesk\\Controller";
 }
 
+std::wstring LoadText(const wchar_t *path, const wchar_t *name)
+{
+	wchar_t value[513]{};
+	DWORD bytes = sizeof(value);
+	if (RegGetValueW(HKEY_CURRENT_USER, path, name, RRF_RT_REG_SZ, nullptr, value, &bytes) != ERROR_SUCCESS)
+		return {};
+	return value;
+}
+
+bool SaveText(HKEY key, const wchar_t *name, const std::wstring &value)
+{
+	const auto *data = reinterpret_cast<const BYTE *>(value.c_str());
+	const auto size = static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t));
+	return RegSetValueExW(key, name, 0, REG_SZ, data, size) == ERROR_SUCCESS;
+}
+
 std::wstring LoadProtectedKey(const wchar_t *path)
 {
 	DWORD count = 0;
@@ -43,20 +59,31 @@ std::wstring LoadProtectedKey(const wchar_t *path)
 RDConnectionSettings LoadPreferences(bool host)
 {
 	RDConnectionSettings settings;
-	wchar_t address[513]{};
-	DWORD bytes = sizeof(address);
 	const auto *path = PreferencesPath(host);
-	if (RegGetValueW(HKEY_CURRENT_USER, path, L"RelayAddress", RRF_RT_REG_SZ, nullptr, address, &bytes)
-		== ERROR_SUCCESS)
-		settings.m_address = address;
+	settings.m_address = LoadText(path, L"RelayAddress");
+	settings.m_fingerprint = LoadText(path, L"TlsSha256");
 	settings.m_apiKey = LoadProtectedKey(path);
+	if (!host)
+	{
+		const auto transport = LoadText(path, L"Transport");
+		if (transport == L"tcp")
+			settings.m_transport = RDTransportPreference::Tcp;
+		else if (transport == L"kcp")
+			settings.m_transport = RDTransportPreference::Kcp;
+	}
 	const auto overrideAddress = ReadEnvironment(L"REMOTE_DESK_RELAY");
 	if (!overrideAddress.empty())
+	{
+		if (overrideAddress != settings.m_address)
+			settings.m_fingerprint.clear();
 		settings.m_address = overrideAddress;
+	}
 	const auto overrideKey = ReadEnvironment(L"REMOTE_DESK_API_KEY");
 	if (!overrideKey.empty())
 		settings.m_apiKey = overrideKey;
-	settings.m_fingerprint = ReadEnvironment(L"REMOTE_DESK_TLS_SHA256");
+	const auto overrideFingerprint = ReadEnvironment(L"REMOTE_DESK_TLS_SHA256");
+	if (!overrideFingerprint.empty())
+		settings.m_fingerprint = overrideFingerprint;
 	return settings;
 }
 
@@ -66,9 +93,9 @@ bool SavePreferences(bool host, const RDConnectionSettings &settings)
 	if (RegCreateKeyExW(HKEY_CURRENT_USER, PreferencesPath(host), 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr)
 		!= ERROR_SUCCESS)
 		return false;
-	const auto text = reinterpret_cast<const BYTE *>(settings.m_address.c_str());
-	const auto addressBytes = static_cast<DWORD>((settings.m_address.size() + 1) * sizeof(wchar_t));
-	bool saved = RegSetValueExW(key, L"RelayAddress", 0, REG_SZ, text, addressBytes) == ERROR_SUCCESS;
+	// Clear the pin first so a partially saved address cannot inherit another server's pin.
+	bool saved = SaveText(key, L"TlsSha256", L"");
+	saved = saved && SaveText(key, L"RelayAddress", settings.m_address);
 	if (settings.m_apiKey.empty())
 	{
 		const auto result = RegDeleteValueW(key, L"ApiKey");
@@ -88,6 +115,16 @@ bool SavePreferences(bool host, const RDConnectionSettings &settings)
 		{
 			saved = false;
 		}
+	}
+	saved = saved && SaveText(key, L"TlsSha256", settings.m_fingerprint);
+	if (!host)
+	{
+		const wchar_t *transport = L"auto";
+		if (settings.m_transport == RDTransportPreference::Tcp)
+			transport = L"tcp";
+		else if (settings.m_transport == RDTransportPreference::Kcp)
+			transport = L"kcp";
+		saved = saved && SaveText(key, L"Transport", transport);
 	}
 	RegCloseKey(key);
 	return saved;

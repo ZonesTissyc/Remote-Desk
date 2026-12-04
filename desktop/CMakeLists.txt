@@ -1,16 +1,23 @@
 cmake_minimum_required(VERSION 3.21)
-project(RemoteDesk LANGUAGES CXX RC)
+project(RemoteDesk LANGUAGES C CXX RC)
+
+add_library(kcp STATIC third_party/kcp/ikcp.c)
+target_include_directories(kcp PUBLIC third_party/kcp)
+if(MSVC)
+    set_property(TARGET kcp PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
 
 function(add_remote_desk target)
     add_executable(${target} WIN32
-        src/main.cpp src/connection.cpp src/relaystream.cpp src/screen.cpp src/preferences.cpp src/strings.rc
+        src/main.cpp src/connection.cpp src/relaystream.cpp src/kcpsocket.cpp
+        src/screen.cpp src/preferences.cpp src/strings.rc
     )
     target_compile_features(${target} PRIVATE cxx_std_17)
     target_compile_definitions(${target} PRIVATE
         UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN SECURITY_WIN32 WINVER=0x0601 _WIN32_WINNT=0x0601
     )
     target_link_libraries(${target} PRIVATE
-        gdiplus comctl32 dwmapi ole32 oleaut32 ws2_32 secur32 crypt32 advapi32
+        gdiplus comctl32 dwmapi ole32 oleaut32 ws2_32 secur32 crypt32 advapi32 bcrypt kcp
     )
 
     if(MSVC)

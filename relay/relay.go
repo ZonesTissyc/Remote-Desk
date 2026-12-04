@@ -21,9 +21,19 @@ import (
 
 const frameLimit = 32 * 1024
 
+type transportMode string
+
+const (
+	transportTCP transportMode = "tcp"
+	transportKCP transportMode = "kcp"
+)
+
 type endpoint struct {
 	net.Conn
 	reader *bufio.Reader
+	kcp    bool
+	dataMu sync.Mutex
+	close  sync.Once
 }
 
 func (e *endpoint) write(line string) error {
@@ -34,11 +44,18 @@ func (e *endpoint) write(line string) error {
 }
 
 func (e *endpoint) abort() {
-	if secure, ok := e.Conn.(*tls.Conn); ok {
-		secure.NetConn().Close()
-		return
-	}
-	e.Close()
+	e.close.Do(func() {
+		if secure, ok := e.Conn.(*tls.Conn); ok {
+			if e.kcp {
+				// KCP has no transport-level FIN. Send TLS close_notify on orderly shutdown.
+				secure.Close()
+				return
+			}
+			secure.NetConn().Close()
+			return
+		}
+		e.Close()
+	})
 }
 
 type share struct {
@@ -49,6 +66,7 @@ type share struct {
 	invitation string
 	startedAt  string
 	control    *endpoint
+	kcp        bool
 	writeMu    sync.Mutex
 	tunnels    map[string]*tunnel
 }
@@ -89,12 +107,16 @@ func pairIndex(keyID int64, code string) string {
 }
 
 func (r *relay) serve(listener net.Listener) error {
+	return r.serveTransport(listener, false)
+}
+
+func (r *relay) serveTransport(listener net.Listener, kcp bool) error {
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
 			return err
 		}
-		go r.handle(&endpoint{Conn: conn, reader: bufio.NewReaderSize(conn, frameLimit)})
+		go r.handle(&endpoint{Conn: conn, reader: bufio.NewReaderSize(conn, frameLimit), kcp: kcp})
 	}
 }
 
@@ -117,10 +139,12 @@ func (r *relay) handle(peer *endpoint) {
 		return
 	}
 	switch {
-	case fields[1] == "REGISTER" && len(fields) == 5:
-		r.register(peer, fields[2], fields[3], fields[4])
-	case fields[1] == "JOIN" && len(fields) == 4:
-		r.join(peer, fields[2], fields[3])
+	case !peer.kcp && fields[1] == "REGISTER" && (len(fields) == 5 || len(fields) == 6 && fields[5] == "KCP"):
+		r.register(peer, fields[2], fields[3], fields[4], len(fields) == 6)
+	case fields[1] == "JOIN" && (len(fields) == 4 || !peer.kcp && len(fields) == 5 && fields[4] == "AUTO"):
+		r.join(peer, fields[2], fields[3], len(fields) == 5, false)
+	case peer.kcp && fields[1] == "JOIN" && len(fields) == 5 && fields[4] == "KCP":
+		r.join(peer, fields[2], fields[3], false, true)
 	case fields[1] == "ATTACH" && len(fields) == 3:
 		transferred = r.attach(peer, fields[2])
 	default:
@@ -128,7 +152,7 @@ func (r *relay) handle(peer *endpoint) {
 	}
 }
 
-func (r *relay) register(peer *endpoint, key, hostField, invitationField string) {
+func (r *relay) register(peer *endpoint, key, hostField, invitationField string, kcp bool) {
 	host, hostErr := base64.RawURLEncoding.DecodeString(hostField)
 	invite, inviteErr := base64.RawURLEncoding.DecodeString(invitationField)
 	if hostErr != nil || inviteErr != nil || len(host) < 1 || len(host) > 128 ||
@@ -142,7 +166,7 @@ func (r *relay) register(peer *endpoint, key, hostField, invitationField string)
 		return
 	}
 	registered := &share{id: id, host: string(host), invitation: invitationField, startedAt: timestamp(),
-		control: peer, tunnels: make(map[string]*tunnel)}
+		control: peer, kcp: kcp, tunnels: make(map[string]*tunnel)}
 	registered.writeMu.Lock()
 	r.mu.Lock()
 	registered.keyID, err = r.store.authenticate(key)
@@ -196,7 +220,7 @@ func reportAuthError(peer *endpoint, err error) {
 	peer.write("ERR key")
 }
 
-func (r *relay) join(peer *endpoint, key, code string) {
+func (r *relay) join(peer *endpoint, key, code string, negotiate, preferKCP bool) {
 	token, err := randomToken(24)
 	if err != nil {
 		peer.write("ERR unavailable")
@@ -231,6 +255,29 @@ func (r *relay) join(peer *endpoint, key, code string) {
 		peer.write("ERR full")
 		return
 	}
+	if peer.kcp && !registered.kcp {
+		r.mu.Unlock()
+		peer.write("ERR transport")
+		return
+	}
+	if negotiate || peer.kcp && !preferKCP {
+		mode, err := r.store.transport()
+		if err != nil {
+			r.mu.Unlock()
+			peer.write("ERR unavailable")
+			return
+		}
+		if peer.kcp && mode != transportKCP {
+			r.mu.Unlock()
+			peer.write("ERR transport")
+			return
+		}
+		if negotiate && mode == transportKCP && registered.kcp {
+			r.mu.Unlock()
+			peer.write("USE KCP")
+			return
+		}
+	}
 	current := &tunnel{id: id, token: token, share: registered, viewer: peer,
 		attached: make(chan struct{}), startedAt: timestamp()}
 	r.offers[token], registered.tunnels[id] = current, current
@@ -238,7 +285,11 @@ func (r *relay) join(peer *endpoint, key, code string) {
 	defer r.finishTunnel(current)
 
 	registered.writeMu.Lock()
-	err = registered.control.write("OFFER " + token)
+	offer := "OFFER " + token
+	if peer.kcp {
+		offer += " KCP"
+	}
+	err = registered.control.write(offer)
 	registered.writeMu.Unlock()
 	if err != nil {
 		peer.write("ERR offline")
@@ -287,6 +338,11 @@ func (r *relay) allowAttempt(ip string) bool {
 func (r *relay) attach(peer *endpoint, token string) bool {
 	r.mu.Lock()
 	current := r.offers[token]
+	if current != nil && current.viewer.kcp != peer.kcp {
+		r.mu.Unlock()
+		peer.write("ERR transport")
+		return false
+	}
 	delete(r.offers, token)
 	if current != nil {
 		current.host = peer
@@ -317,13 +373,23 @@ func (w meteredWriter) Write(data []byte) (int, error) {
 }
 
 func (t *tunnel) copy() {
+	hostReader, viewerReader := io.Reader(t.host.reader), io.Reader(t.viewer.reader)
+	hostWriter, viewerWriter := io.Writer(t.host), io.Writer(t.viewer)
+	if t.viewer.kcp {
+		hostReader, viewerReader = &kcpDataReader{peer: t.host}, &kcpDataReader{peer: t.viewer}
+		hostWriter, viewerWriter = kcpDataWriter{t.host}, kcpDataWriter{t.viewer}
+		stop := make(chan struct{})
+		defer close(stop)
+		go t.host.keepDataAlive(stop)
+		go t.viewer.keepDataAlive(stop)
+	}
 	done := make(chan struct{}, 2)
 	go func() {
-		io.Copy(meteredWriter{dst: t.host, count: &t.toHost}, t.viewer.reader)
+		io.Copy(meteredWriter{dst: hostWriter, count: &t.toHost}, viewerReader)
 		done <- struct{}{}
 	}()
 	go func() {
-		io.Copy(meteredWriter{dst: t.viewer, count: &t.toViewer}, t.host.reader)
+		io.Copy(meteredWriter{dst: viewerWriter, count: &t.toViewer}, hostReader)
 		done <- struct{}{}
 	}()
 	<-done
@@ -351,53 +417,66 @@ func (r *relay) finishTunnel(t *tunnel) {
 	}
 }
 
-func (r *relay) stopLocked(s *share, reason string) {
+func (r *relay) detachShareLocked(s *share, reason string) []*endpoint {
 	if r.shares[s.index] != s {
-		return
+		return nil
 	}
 	delete(r.shares, s.index)
-	s.control.abort()
+	peers := []*endpoint{s.control}
 	for _, t := range s.tunnels {
 		delete(r.offers, t.token)
 		t.reason = reason
-		t.viewer.abort()
+		peers = append(peers, t.viewer)
 		if t.host != nil {
-			t.host.abort()
+			peers = append(peers, t.host)
 		} else {
 			close(t.attached)
 		}
+	}
+	return peers
+}
+
+func closePeers(peers []*endpoint) {
+	for _, peer := range peers {
+		peer.abort()
 	}
 }
 
 func (r *relay) stopShare(s *share, reason string) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.stopLocked(s, reason)
+	peers := r.detachShareLocked(s, reason)
+	r.mu.Unlock()
+	closePeers(peers)
 }
 
 func (r *relay) stop(id string) error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	for _, s := range r.shares {
 		if s.id == id {
-			r.stopLocked(s, "admin_stopped")
+			peers := r.detachShareLocked(s, "admin_stopped")
+			r.mu.Unlock()
+			closePeers(peers)
 			return nil
 		}
 	}
+	r.mu.Unlock()
 	return errors.New("share not found")
 }
 
 func (r *relay) revoke(id int64) error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if err := r.store.revoke(id); err != nil {
+		r.mu.Unlock()
 		return err
 	}
+	var peers []*endpoint
 	for _, s := range r.shares {
 		if s.keyID == id {
-			r.stopLocked(s, "key_revoked")
+			peers = append(peers, r.detachShareLocked(s, "key_revoked")...)
 		}
 	}
+	r.mu.Unlock()
+	closePeers(peers)
 	return nil
 }
 

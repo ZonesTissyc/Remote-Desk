@@ -41,6 +41,8 @@ func newAdmin(gateway *relay, user, password string) http.Handler {
 	mux.HandleFunc("GET /api/admin/shares", a.require(a.shares))
 	mux.HandleFunc("DELETE /api/admin/shares/{id}", a.require(a.stopShare))
 	mux.HandleFunc("GET /api/admin/usage", a.require(a.usage))
+	mux.HandleFunc("GET /api/admin/transport", a.require(a.transport))
+	mux.HandleFunc("PUT /api/admin/transport", a.require(a.updateTransport))
 	dist, err := fs.Sub(website, "web/dist")
 	if err != nil {
 		panic(err)
@@ -59,6 +61,35 @@ func newAdmin(gateway *relay, user, password string) http.Handler {
 		}
 		mux.ServeHTTP(w, req)
 	})
+}
+
+type transportSettings struct {
+	Mode transportMode `json:"mode"`
+}
+
+func (a *admin) transport(w http.ResponseWriter, req *http.Request) {
+	mode, err := a.relay.store.transport()
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, transportSettings{Mode: mode})
+}
+
+func (a *admin) updateTransport(w http.ResponseWriter, req *http.Request) {
+	var value transportSettings
+	if !readJSON(w, req, &value) {
+		return
+	}
+	if value.Mode != transportTCP && value.Mode != transportKCP {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid transport"})
+		return
+	}
+	if err := a.relay.store.setTransport(value.Mode); err != nil {
+		internal(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, value)
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {

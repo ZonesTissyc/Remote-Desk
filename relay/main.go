@@ -15,6 +15,8 @@ import (
 	"path/filepath"
 	"syscall"
 	"time"
+
+	kcp "github.com/xtaci/kcp-go/v5"
 )
 
 type settings struct {
@@ -81,6 +83,12 @@ func serve(cfg settings) error {
 		return err
 	}
 	defer relayListener.Close()
+	udp, err := kcp.ListenWithOptions(relayListener.Addr().String(), nil, 0, 0)
+	if err != nil {
+		return fmt.Errorf("listen for KCP: %w", err)
+	}
+	defer udp.Close()
+	kcpListener := tls.NewListener(kcpRelayListener{udp}, tlsConfig)
 	adminTCP, err := net.Listen("tcp", cfg.AdminListen)
 	if err != nil {
 		return err
@@ -91,10 +99,11 @@ func serve(cfg settings) error {
 		IdleTimeout: 60 * time.Second}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	result := make(chan error, 2)
+	result := make(chan error, 3)
 	go func() { result <- gateway.serve(relayListener) }()
+	go func() { result <- gateway.serveTransport(kcpListener, true) }()
 	go func() { result <- admin.Serve(tls.NewListener(adminTCP, tlsConfig)) }()
-	log.Printf("relay %s, admin https://%s", relayListener.Addr(), adminTCP.Addr())
+	log.Printf("relay TCP %s, KCP/UDP %s, admin https://%s", relayListener.Addr(), udp.Addr(), adminTCP.Addr())
 	select {
 	case err := <-result:
 		return err

@@ -9,10 +9,19 @@
 #include <wincrypt.h>
 #include <ws2tcpip.h>
 
+// Expose the TCP statistics layout without changing the minimum supported Windows version.
+#pragma push_macro("NTDDI_VERSION")
+#undef NTDDI_VERSION
+#define NTDDI_VERSION NTDDI_WIN10_RS2
+#include <mstcpip.h>
+#pragma pop_macro("NTDDI_VERSION")
+
 #include <algorithm>
 #include <array>
 #include <charconv>
 #include <cstring>
+
+#include "kcpsocket.h"
 
 namespace rd
 {
@@ -21,6 +30,16 @@ namespace
 
 constexpr size_t MAX_ENCRYPTED_BUFFER = 256 * 1024;
 constexpr size_t MAX_LINE = 32 * 1024;
+constexpr int MAX_DATA_FRAME = 32 * 1024;
+constexpr unsigned short END_DATA = 0xffff;
+
+bool EnableInteractiveSending(SOCKET socket)
+{
+	const BOOL enabled = TRUE;
+	// RDP input and TLS records can be small consecutive writes during a drag.
+	return setsockopt(socket, IPPROTO_TCP, TCP_NODELAY,
+		reinterpret_cast<const char *>(&enabled), sizeof(enabled)) == 0;
+}
 
 bool SplitAddress(const std::wstring &address, std::wstring &host, unsigned short &port)
 {
@@ -108,7 +127,7 @@ bool RDSocket::connectTo(const std::wstring &host, unsigned short port)
 		const SOCKET candidate = socket(address->ai_family, SOCK_STREAM, IPPROTO_TCP);
 		if (candidate == INVALID_SOCKET)
 			continue;
-		if (ConnectWithTimeout(candidate, *address))
+		if (EnableInteractiveSending(candidate) && ConnectWithTimeout(candidate, *address))
 		{
 			m_socket = candidate;
 			break;
@@ -149,7 +168,7 @@ bool RDSocket::acceptOne(const std::atomic<bool> &cancelled, RDSocket &peer) con
 		if (result > 0)
 		{
 			peer.m_socket = accept(m_socket, nullptr, nullptr);
-			return peer.m_socket != INVALID_SOCKET;
+			return peer.m_socket != INVALID_SOCKET && EnableInteractiveSending(peer.m_socket);
 		}
 	}
 	return false;
@@ -173,6 +192,17 @@ int RDSocket::read(char *buffer, int count) const
 	return recv(m_socket, buffer, count, 0);
 }
 
+unsigned long RDSocket::relayLatencyMilliseconds() const
+{
+	TCP_INFO_v0 stats{};
+	ULONG version = 0;
+	DWORD bytes = 0;
+	if (WSAIoctl(m_socket, SIO_TCP_INFO, &version, sizeof(version), &stats, sizeof(stats), &bytes,
+		nullptr, nullptr) != 0 || bytes < sizeof(stats) || stats.RttUs == 0)
+		return 0;
+	return static_cast<unsigned long>((static_cast<unsigned long long>(stats.RttUs) + 999) / 1000);
+}
+
 void RDSocket::setReadTimeout(DWORD milliseconds) const
 {
 	setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&milliseconds), sizeof(milliseconds));
@@ -182,6 +212,12 @@ void RDSocket::cancel() const
 {
 	if (m_socket != INVALID_SOCKET)
 		shutdown(m_socket, SD_BOTH);
+}
+
+RDTlsStream::RDTlsStream(RDTransport transport)
+{
+	if (transport == RDTransport::Kcp)
+		m_kcp = std::make_unique<RDKcpSocket>();
 }
 
 RDTlsStream::~RDTlsStream()
@@ -195,13 +231,11 @@ RDTlsStream::~RDTlsStream()
 bool RDTlsStream::connectTo(const std::wstring &address, const std::wstring &pin, std::wstring &error)
 {
 	std::wstring host;
-	unsigned short port = 0;
-	if (!SplitAddress(address, host, port) || !m_socket.connectTo(host, port))
+	if (!connectTransport(address, host))
 	{
-		error = L"TCP";
+		error = m_kcp ? L"KCP" : L"TCP";
 		return false;
 	}
-	m_socket.setReadTimeout(10000);
 	const SECURITY_STATUS status = handshake(host, !pin.empty());
 	if (status != SEC_E_OK)
 	{
@@ -210,10 +244,39 @@ bool RDTlsStream::connectTo(const std::wstring &address, const std::wstring &pin
 	}
 	if (!pin.empty() && !verifyPin(pin))
 	{
-		error = L"TLS fingerprint";
+		error = TLS_PIN_MISMATCH;
 		return false;
 	}
-	m_socket.setReadTimeout(0);
+	setReadTimeout(0);
+	return true;
+}
+
+std::wstring RDTlsStream::ReadPeerFingerprint(const std::wstring &address, RDTransport transport)
+{
+	// This connection only reads the certificate. Application traffic requires a separate verified connection.
+	RDTlsStream probe(transport);
+	std::wstring host;
+	std::array<BYTE, 32> digest{};
+	if (!probe.connectTransport(address, host) || probe.handshake(host, true) != SEC_E_OK
+		|| !probe.readPeerDigest(digest.data(), static_cast<DWORD>(digest.size())))
+		return {};
+	constexpr wchar_t hex[] = L"0123456789ABCDEF";
+	std::wstring fingerprint;
+	for (const auto byte : digest)
+	{
+		fingerprint += hex[byte >> 4];
+		fingerprint += hex[byte & 0x0f];
+	}
+	return fingerprint;
+}
+
+bool RDTlsStream::connectTransport(const std::wstring &address, std::wstring &host)
+{
+	unsigned short port = 0;
+	if (!SplitAddress(address, host, port)
+		|| !(m_kcp ? m_kcp->connectTo(host, port) : m_socket.connectTo(host, port)))
+		return false;
+	setReadTimeout(m_kcp ? 3500 : 10000);
 	return true;
 }
 
@@ -249,8 +312,8 @@ SECURITY_STATUS RDTlsStream::handshake(const std::wstring &host, bool pinned)
 			m_hasContext = true;
 		if (outgoing.pvBuffer)
 		{
-			const bool sent = m_socket.write(static_cast<const char *>(outgoing.pvBuffer),
-				static_cast<int>(outgoing.cbBuffer));
+			const bool sent = writeRaw(static_cast<const char *>(outgoing.pvBuffer),
+				static_cast<int>(outgoing.cbBuffer), false);
 			FreeContextBuffer(outgoing.pvBuffer);
 			if (!sent)
 				return SEC_E_INTERNAL_ERROR;
@@ -266,20 +329,23 @@ SECURITY_STATUS RDTlsStream::handshake(const std::wstring &host, bool pinned)
 	}
 }
 
-bool RDTlsStream::verifyPin(const std::wstring &pin)
+bool RDTlsStream::readPeerDigest(BYTE *digest, DWORD size)
 {
-	std::array<BYTE, 32> digest{};
-	if (pin.size() != digest.size() * 2)
-		return false;
 	PCCERT_CONTEXT certificate = nullptr;
 	if (QueryContextAttributesW(&m_context, SECPKG_ATTR_REMOTE_CERT_CONTEXT, &certificate) != SEC_E_OK
 		|| !certificate)
 		return false;
-	DWORD length = static_cast<DWORD>(digest.size());
+	DWORD length = size;
 	const BOOL hashed = CryptHashCertificate2(L"SHA256", 0, nullptr, certificate->pbCertEncoded,
-		certificate->cbCertEncoded, digest.data(), &length);
+		certificate->cbCertEncoded, digest, &length);
 	CertFreeCertificateContext(certificate);
-	if (!hashed || length != digest.size())
+	return hashed && length == size;
+}
+
+bool RDTlsStream::verifyPin(const std::wstring &pin)
+{
+	std::array<BYTE, 32> digest{};
+	if (pin.size() != digest.size() * 2 || !readPeerDigest(digest.data(), static_cast<DWORD>(digest.size())))
 		return false;
 	unsigned int differences = 0;
 	for (size_t index = 0; index < digest.size(); ++index)
@@ -296,7 +362,8 @@ bool RDTlsStream::verifyPin(const std::wstring &pin)
 bool RDTlsStream::readEncrypted()
 {
 	std::array<char, 16384> buffer{};
-	const int count = m_socket.read(buffer.data(), static_cast<int>(buffer.size()));
+	const int capacity = static_cast<int>(buffer.size());
+	const int count = m_kcp ? m_kcp->read(buffer.data(), capacity) : m_socket.read(buffer.data(), capacity);
 	if (count <= 0 || m_encrypted.size() + count > MAX_ENCRYPTED_BUFFER)
 		return false;
 	m_encrypted.insert(m_encrypted.end(), buffer.data(), buffer.data() + count);
@@ -370,6 +437,11 @@ bool RDTlsStream::readLine(std::string &line)
 
 bool RDTlsStream::write(const char *data, int count)
 {
+	return writeEncrypted(data, count, false);
+}
+
+bool RDTlsStream::writeEncrypted(const char *data, int count, bool closing)
+{
 	const size_t allocation = m_sizes.cbHeader + m_sizes.cbMaximumMessage + m_sizes.cbTrailer;
 	std::vector<char> buffer(allocation);
 	while (count > 0)
@@ -381,8 +453,10 @@ bool RDTlsStream::write(const char *data, int count)
 			{chunk, SECBUFFER_DATA, payload}, {m_sizes.cbTrailer, SECBUFFER_STREAM_TRAILER, payload + chunk},
 			{0, SECBUFFER_EMPTY, nullptr}};
 		SecBufferDesc message{SECBUFFER_VERSION, ARRAYSIZE(blocks), blocks};
-		if (EncryptMessage(&m_context, 0, &message, 0) != SEC_E_OK
-			|| !m_socket.write(buffer.data(), static_cast<int>(blocks[0].cbBuffer + blocks[1].cbBuffer + blocks[2].cbBuffer)))
+		if (EncryptMessage(&m_context, 0, &message, 0) != SEC_E_OK)
+			return false;
+		const int encryptedSize = static_cast<int>(blocks[0].cbBuffer + blocks[1].cbBuffer + blocks[2].cbBuffer);
+		if (!writeRaw(buffer.data(), encryptedSize, closing))
 			return false;
 		data += chunk;
 		count -= static_cast<int>(chunk);
@@ -396,14 +470,101 @@ bool RDTlsStream::writeLine(const std::string &line)
 	return frame.size() < MAX_LINE && write(frame.data(), static_cast<int>(frame.size()));
 }
 
+bool RDTlsStream::readExact(char *data, int count)
+{
+	while (count > 0)
+	{
+		const int received = read(data, count);
+		if (received <= 0)
+			return false;
+		data += received;
+		count -= received;
+	}
+	return true;
+}
+
+int RDTlsStream::readData(char *data, int capacity)
+{
+	if (!m_kcp)
+		return read(data, capacity);
+	while (m_dataRemaining == 0)
+	{
+		unsigned short length = 0;
+		if (!readExact(reinterpret_cast<char *>(&length), sizeof(length)))
+			return 0;
+		m_dataRemaining = ntohs(length);
+		if (m_dataRemaining > MAX_DATA_FRAME)
+			return 0;
+		if (m_dataRemaining == 0 && !writeFrame(nullptr, 0))
+			return 0;
+	}
+	const int received = read(data, std::min(capacity, m_dataRemaining));
+	m_dataRemaining -= received;
+	return received;
+}
+
+bool RDTlsStream::writeFrame(const char *data, int count)
+{
+	const unsigned short header = htons(static_cast<unsigned short>(count));
+	std::vector<char> frame(sizeof(header) + count);
+	std::memcpy(frame.data(), &header, sizeof(header));
+	if (count > 0)
+		std::memcpy(frame.data() + sizeof(header), data, count);
+	std::lock_guard<std::mutex> lock(m_dataWriteMutex);
+	return !m_dataEnded && write(frame.data(), static_cast<int>(frame.size()));
+}
+
+bool RDTlsStream::writeData(const char *data, int count)
+{
+	if (!m_kcp)
+		return write(data, count);
+	return count <= MAX_DATA_FRAME && writeFrame(data, count);
+}
+
+void RDTlsStream::endData()
+{
+	if (!m_kcp)
+		return;
+	std::unique_lock<std::mutex> lock(m_dataWriteMutex, std::try_to_lock);
+	if (!lock || m_dataEnded)
+		return;
+	m_dataEnded = true;
+	const unsigned short header = htons(END_DATA);
+	const bool sent = writeEncrypted(reinterpret_cast<const char *>(&header), sizeof(header), true);
+	lock.unlock();
+	if (sent)
+		m_kcp->drain();
+}
+
+unsigned long RDTlsStream::relayLatencyMilliseconds() const
+{
+	return m_kcp ? m_kcp->relayLatencyMilliseconds() : m_socket.relayLatencyMilliseconds();
+}
+
+void RDTlsStream::setDataTimeout() const
+{
+	setReadTimeout(m_kcp ? 40000 : 0);
+}
+
+bool RDTlsStream::writeRaw(const char *data, int count, bool closing)
+{
+	return m_kcp ? m_kcp->write(data, count, closing) : m_socket.write(data, count);
+}
+
 void RDTlsStream::setReadTimeout(DWORD milliseconds) const
 {
-	m_socket.setReadTimeout(milliseconds);
+	if (m_kcp)
+		m_kcp->setReadTimeout(milliseconds);
+	else
+		m_socket.setReadTimeout(milliseconds);
 }
 
 void RDTlsStream::cancel() const
 {
-	m_socket.cancel();
+	if (m_kcp)
+		m_kcp->cancel();
+	else
+		m_socket.cancel();
 }
 
 std::string ToUtf8(const std::wstring &value)

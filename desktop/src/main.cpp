@@ -34,6 +34,8 @@ constexpr wchar_t APP_CLASS[] = L"RemoteDesk.Pairing";
 
 constexpr int WINDOW_WIDTH = 610;
 constexpr int WINDOW_HEIGHT = 292;
+constexpr int BASIC_SETTINGS_HEIGHT = 304;
+constexpr int SETTINGS_HEIGHT = IS_HOST ? 368 : 428;
 constexpr int FORM_X = 28;
 constexpr int FORM_WIDTH = WINDOW_WIDTH - 2 * FORM_X;
 constexpr int FIELD_HEIGHT = 38;
@@ -43,6 +45,8 @@ constexpr int CODE_WIDTH = FORM_WIDTH - ACTION_WIDTH - 12;
 constexpr int CODE_Y = 126;
 constexpr int ADDRESS_Y = 85;
 constexpr int KEY_Y = 155;
+constexpr int FINGERPRINT_Y = 225;
+constexpr int TRANSPORT_Y = 293;
 constexpr int FOOTER_Y = 236;
 constexpr int FOOTER_BUTTON_Y = 247;
 constexpr int FOOTER_BUTTON_HEIGHT = 34;
@@ -56,7 +60,10 @@ enum RDControlId
 	ApiKeyId,
 	SaveButtonId,
 	BackButtonId,
-	CopyButtonId
+	CopyButtonId,
+	FingerprintId,
+	TransportId,
+	AdvancedButtonId
 };
 
 std::wstring Text(UINT id)
@@ -137,8 +144,11 @@ private:
 	HWND addButton(RDControlId id, UINT label, int x, int y, int width, int height);
 	HWND addEdit(RDControlId id, int y, int width, UINT hint, DWORD style = 0);
 	void openScreen(bool settings);
+	void layoutScreen();
+	int screenHeight() const;
 	void showFeedback(const std::wstring &text, bool error = false);
 	void saveSettings();
+	void confirmRelayCertificate(const std::wstring &fingerprint);
 	void primaryAction();
 	void stop();
 	void receiveTransport(LPARAM lParam);
@@ -159,12 +169,16 @@ private:
 	HWND m_settingsButton = nullptr;
 	HWND m_address = nullptr;
 	HWND m_key = nullptr;
+	HWND m_fingerprint = nullptr;
+	HWND m_transport = nullptr;
+	HWND m_advanced = nullptr;
 	HWND m_save = nullptr;
 	HWND m_back = nullptr;
 	HWND m_copy = nullptr;
 	HFONT m_editFont = nullptr;
 	float m_scale = 1;
 	bool m_settingsOpen = false;
+	bool m_advancedOpen = false;
 	bool m_feedbackError = false;
 	bool m_active = false;
 	unsigned int m_generation = 0;
@@ -174,6 +188,7 @@ private:
 	std::unique_ptr<rd::RDConnection> m_connection;
 	std::unique_ptr<rd::RDScreenHost> m_sharer;
 	std::unique_ptr<rd::RDScreenViewer> m_viewer;
+	std::wstring m_viewerConnectionDetails;
 };
 
 int RDApplication::pixels(int value) const
@@ -223,12 +238,26 @@ bool RDApplication::createControls()
 		ACTION_WIDTH, FOOTER_BUTTON_HEIGHT);
 	m_address = addEdit(RelayAddressId, ADDRESS_Y, FORM_WIDTH, RID_ADDRESS_ENTRY);
 	m_key = addEdit(ApiKeyId, KEY_Y, FORM_WIDTH, 0, ES_PASSWORD);
-	m_back = addButton(BackButtonId, RID_BACK, ACTION_X - 91, FOOTER_BUTTON_Y, 80, FOOTER_BUTTON_HEIGHT);
-	m_save = addButton(SaveButtonId, RID_SAVE, ACTION_X, FOOTER_BUTTON_Y, ACTION_WIDTH, FOOTER_BUTTON_HEIGHT);
+	m_fingerprint = addEdit(FingerprintId, FINGERPRINT_Y, FORM_WIDTH, RID_TLS_FINGERPRINT_HINT);
 	if (IS_HOST)
 		m_copy = addButton(CopyButtonId, RID_COPY, FORM_X, 174, 112, 32);
+	else
+	{
+		m_transport = CreateWindowExW(0, L"COMBOBOX", nullptr, WS_CHILD | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST,
+			pixels(FORM_X), pixels(TRANSPORT_Y), pixels(FORM_WIDTH), pixels(122), m_window,
+			reinterpret_cast<HMENU>(static_cast<INT_PTR>(TransportId)), m_instance, nullptr);
+		if (m_transport)
+		{
+			SendMessageW(m_transport, WM_SETFONT, reinterpret_cast<WPARAM>(m_editFont), FALSE);
+			for (UINT label : {RID_TRANSPORT_AUTO, RID_TRANSPORT_TCP, RID_TRANSPORT_KCP})
+				SendMessageW(m_transport, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Text(label).c_str()));
+		}
+	}
+	m_advanced = addButton(AdvancedButtonId, RID_ADVANCED, FORM_X, FOOTER_BUTTON_Y, 112, FOOTER_BUTTON_HEIGHT);
+	m_back = addButton(BackButtonId, RID_BACK, ACTION_X - 91, FOOTER_BUTTON_Y, 80, FOOTER_BUTTON_HEIGHT);
+	m_save = addButton(SaveButtonId, RID_SAVE, ACTION_X, FOOTER_BUTTON_Y, ACTION_WIDTH, FOOTER_BUTTON_HEIGHT);
 	if (!m_editFont || !m_code || !m_primary || !m_settingsButton || !m_address || !m_key || !m_save
-		|| !m_back || (IS_HOST && !m_copy))
+		|| !m_back || !m_fingerprint || !m_advanced || (IS_HOST ? !m_copy : !m_transport))
 		return false;
 	openScreen(false);
 	return true;
@@ -237,18 +266,56 @@ bool RDApplication::createControls()
 void RDApplication::openScreen(bool settings)
 {
 	m_settingsOpen = settings;
+	m_advancedOpen = false;
 	m_feedback.clear();
 	if (settings)
 	{
 		SetWindowTextW(m_address, m_settings.m_address.c_str());
 		SetWindowTextW(m_key, m_settings.m_apiKey.c_str());
+		SetWindowTextW(m_fingerprint, m_settings.m_fingerprint.c_str());
+		if (m_transport)
+			SendMessageW(m_transport, CB_SETCURSEL, static_cast<WPARAM>(m_settings.m_transport), 0);
 	}
-	for (HWND control : {m_code, m_primary, m_settingsButton})
-		ShowWindow(control, settings ? SW_HIDE : SW_SHOW);
-	for (HWND control : {m_address, m_key, m_save, m_back})
-		ShowWindow(control, settings ? SW_SHOW : SW_HIDE);
-	updateButtons();
+	layoutScreen();
 	SetFocus(settings ? m_address : IS_HOST ? m_primary : m_code);
+}
+
+int RDApplication::screenHeight() const
+{
+	if (!m_settingsOpen)
+		return WINDOW_HEIGHT;
+	return m_advancedOpen ? SETTINGS_HEIGHT : BASIC_SETTINGS_HEIGHT;
+}
+
+void RDApplication::layoutScreen()
+{
+	for (HWND control : {m_code, m_primary, m_settingsButton})
+		ShowWindow(control, m_settingsOpen ? SW_HIDE : SW_SHOW);
+	for (HWND control : {m_address, m_key, m_advanced, m_save, m_back})
+		ShowWindow(control, m_settingsOpen ? SW_SHOW : SW_HIDE);
+	ShowWindow(m_fingerprint, m_advancedOpen ? SW_SHOW : SW_HIDE);
+	if (m_transport)
+		ShowWindow(m_transport, m_advancedOpen ? SW_SHOW : SW_HIDE);
+	SetLabel(m_advanced, m_advancedOpen ? RID_ADVANCED_HIDE : RID_ADVANCED);
+	const int extra = screenHeight() - WINDOW_HEIGHT;
+	for (HWND control : {m_settingsButton, m_save})
+		MoveWindow(control, pixels(ACTION_X), pixels(FOOTER_BUTTON_Y + extra),
+			pixels(ACTION_WIDTH), pixels(FOOTER_BUTTON_HEIGHT), TRUE);
+	MoveWindow(m_back, pixels(ACTION_X - 91), pixels(FOOTER_BUTTON_Y + extra),
+		pixels(80), pixels(FOOTER_BUTTON_HEIGHT), TRUE);
+	MoveWindow(m_advanced, pixels(FORM_X), pixels(FOOTER_BUTTON_Y + extra),
+		pixels(112), pixels(FOOTER_BUTTON_HEIGHT), TRUE);
+	RECT size{0, 0, pixels(WINDOW_WIDTH), pixels(WINDOW_HEIGHT + extra)};
+	AdjustWindowRectEx(&size, static_cast<DWORD>(GetWindowLongPtrW(m_window, GWL_STYLE)), FALSE,
+		static_cast<DWORD>(GetWindowLongPtrW(m_window, GWL_EXSTYLE)));
+	RECT position{};
+	RECT work{};
+	GetWindowRect(m_window, &position);
+	SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+	const int top = std::max(work.top, std::min(position.top, work.bottom - (size.bottom - size.top)));
+	SetWindowPos(m_window, nullptr, position.left, top, size.right - size.left, size.bottom - size.top,
+		SWP_NOZORDER | SWP_NOACTIVATE);
+	updateButtons();
 	redraw();
 }
 
@@ -264,6 +331,32 @@ void RDApplication::saveSettings()
 	auto settings = m_settings;
 	settings.m_address = Trim(ReadEdit(m_address));
 	settings.m_apiKey = Trim(ReadEdit(m_key));
+	settings.m_fingerprint = Trim(ReadEdit(m_fingerprint));
+	if (m_transport)
+	{
+		const auto selection = SendMessageW(m_transport, CB_GETCURSEL, 0, 0);
+		if (selection != CB_ERR)
+			settings.m_transport = static_cast<rd::RDTransportPreference>(selection);
+	}
+	auto &fingerprint = settings.m_fingerprint;
+	fingerprint.erase(std::remove_if(fingerprint.begin(), fingerprint.end(), [](wchar_t character) {
+		return character == L':' || character == L' ' || character == L'\t'
+			|| character == L'\r' || character == L'\n';
+	}), fingerprint.end());
+	if (settings.m_address != m_settings.m_address
+		&& CompareStringOrdinal(fingerprint.c_str(), -1, m_settings.m_fingerprint.c_str(), -1, TRUE) == CSTR_EQUAL)
+		fingerprint.clear();
+	if (!fingerprint.empty() && (fingerprint.size() != 64
+		|| fingerprint.find_first_not_of(L"0123456789abcdefABCDEF") != std::wstring::npos))
+	{
+		m_advancedOpen = true;
+		layoutScreen();
+		SetFocus(m_fingerprint);
+		showFeedback(Text(RID_TLS_FINGERPRINT_INVALID), true);
+		return;
+	}
+	if (settings.m_address.empty())
+		fingerprint.clear();
 	if (settings.m_address.empty() != settings.m_apiKey.empty())
 	{
 		SetFocus(settings.m_address.empty() ? m_address : m_key);
@@ -350,6 +443,52 @@ void RDApplication::stop()
 	updateButtons();
 }
 
+void RDApplication::confirmRelayCertificate(const std::wstring &fingerprint)
+{
+	std::wstring formatted;
+	for (size_t index = 0; index < fingerprint.size(); index += 2)
+	{
+		if (index != 0)
+			formatted += index % 32 == 0 ? L'\n' : L':';
+		formatted.append(fingerprint, index, 2);
+	}
+	const auto title = Text(RID_TLS_CONFIRM_TITLE);
+	const auto content = m_settings.m_address + L"\n\n" + Text(RID_TLS_FINGERPRINT) + L"\n" + formatted
+		+ L"\n\n" + Text(RID_TLS_CONFIRM_BODY);
+	const auto trust = Text(RID_TLS_TRUST_CONTINUE);
+	constexpr int trustButtonId = 100;
+	const TASKDIALOG_BUTTON trustButton{trustButtonId, trust.c_str()};
+	TASKDIALOGCONFIG dialog{};
+	dialog.cbSize = sizeof(dialog);
+	dialog.hwndParent = m_window;
+	dialog.dwFlags = TDF_POSITION_RELATIVE_TO_WINDOW;
+	dialog.dwCommonButtons = TDCBF_CANCEL_BUTTON;
+	dialog.pszWindowTitle = title.c_str();
+	dialog.pszMainInstruction = title.c_str();
+	dialog.pszMainIcon = TD_WARNING_ICON;
+	dialog.pszContent = content.c_str();
+	dialog.cButtons = 1;
+	dialog.pButtons = &trustButton;
+	dialog.nDefaultButton = IDCANCEL;
+	dialog.cxWidth = 330;
+	int choice = IDCANCEL;
+	if (FAILED(TaskDialogIndirect(&dialog, &choice, nullptr, nullptr)) || choice != trustButtonId)
+	{
+		showFeedback(Text(RID_TLS_UNTRUSTED), true);
+		return;
+	}
+
+	auto settings = m_settings;
+	settings.m_fingerprint = fingerprint;
+	if (!rd::SavePreferences(IS_HOST, settings))
+	{
+		showFeedback(Text(RID_CONFIG_SAVE_FAILED), true);
+		return;
+	}
+	m_settings = std::move(settings);
+	primaryAction();
+}
+
 void RDApplication::receiveTransport(LPARAM lParam)
 {
 	const std::unique_ptr<rd::RDTransportEvent> event(reinterpret_cast<rd::RDTransportEvent *>(lParam));
@@ -365,8 +504,12 @@ void RDApplication::receiveTransport(LPARAM lParam)
 		break;
 	case rd::RDTransportState::ViewerReady:
 	{
+		const wchar_t *protocol = event->m_transport == rd::RDTransport::Kcp ? L"KCP (UDP)" : L"TCP";
+		m_viewerConnectionDetails = std::wstring(L"   |   ") + protocol + L"   |   "
+			+ Text(RID_VIEWER_RELAY) + L" " + m_settings.m_address;
 		m_viewer = std::make_unique<rd::RDScreenViewer>();
-		const HRESULT result = m_viewer->open(m_window, m_instance, Text(RID_VIEWER_TITLE), event->m_value);
+		const HRESULT result = m_viewer->open(m_window, m_instance, Text(RID_VIEWER_TITLE), event->m_value,
+			Text(RID_VIEWER_CONNECTING) + m_viewerConnectionDetails);
 		if (FAILED(result))
 		{
 			stop();
@@ -374,10 +517,17 @@ void RDApplication::receiveTransport(LPARAM lParam)
 		}
 		else
 		{
+			m_viewer->setFullscreenStatus(event->m_transport == rd::RDTransport::Kcp ? L"KCP" : L"TCP", [this] {
+				return m_connection ? m_connection->relayLatencyMilliseconds() : 0;
+			});
 			showFeedback(Text(RID_OPENING));
 		}
 		break;
 	}
+	case rd::RDTransportState::CertificateConfirmation:
+		stop();
+		confirmRelayCertificate(event->m_value);
+		break;
 	case rd::RDTransportState::Failed:
 	{
 		const auto &reason = event->m_value;
@@ -390,6 +540,10 @@ void RDApplication::receiveTransport(LPARAM lParam)
 			message = Text(RID_RATE_LIMIT);
 		else if (reason == L"full")
 			message = Text(RID_FULL);
+		else if (reason == rd::TLS_UNTRUSTED)
+			message = Text(RID_TLS_UNTRUSTED);
+		else if (reason == rd::TLS_PIN_MISMATCH)
+			message = Text(RID_TLS_MISMATCH);
 		else
 			message = Text(RID_FAILED) + L" (" + reason + L")";
 		stop();
@@ -418,6 +572,8 @@ void RDApplication::receiveScreen(WPARAM wParam, LPARAM lParam)
 	if (wParam == DISPID_RDPSRAPI_EVENT_ON_VIEWER_CONNECTED)
 	{
 		m_active = true;
+		if (m_viewer)
+			m_viewer->setConnectionInfo(Text(RID_VIEWER_CONNECTED) + m_viewerConnectionDetails);
 		showFeedback(Text(RID_CONNECTED));
 		updateButtons();
 	}
@@ -468,7 +624,7 @@ void RDApplication::command(WPARAM wParam)
 {
 	const auto id = static_cast<RDControlId>(LOWORD(wParam));
 	const WORD notification = HIWORD(wParam);
-	if (id == PairCodeId || id == RelayAddressId || id == ApiKeyId)
+	if (id == PairCodeId || id == RelayAddressId || id == ApiKeyId || id == FingerprintId)
 	{
 		if (notification == EN_CHANGE)
 			m_feedback.clear();
@@ -482,6 +638,12 @@ void RDApplication::command(WPARAM wParam)
 	case ConnectButtonId: primaryAction(); break;
 	case SettingsButtonId: if (!m_connection) openScreen(true); break;
 	case SaveButtonId: saveSettings(); break;
+	case AdvancedButtonId:
+		m_advancedOpen = !m_advancedOpen;
+		m_feedback.clear();
+		layoutScreen();
+		SetFocus(m_advancedOpen ? m_fingerprint : m_advanced);
+		break;
 	case BackButtonId: openScreen(false); break;
 	case CopyButtonId: copyCode(); break;
 	default: break;
@@ -497,8 +659,10 @@ void RDApplication::drawField(Gdiplus::Graphics &graphics, int y, int width, boo
 void RDApplication::drawFooter(Gdiplus::Graphics &graphics) const
 {
 	Gdiplus::SolidBrush background(ui::footer);
-	graphics.FillRectangle(&background, 0, FOOTER_Y, WINDOW_WIDTH, WINDOW_HEIGHT - FOOTER_Y);
-	ui::stroke(graphics, 0, FOOTER_Y, WINDOW_WIDTH, FOOTER_Y, ui::separator);
+	const int footerY = FOOTER_Y + screenHeight() - WINDOW_HEIGHT;
+	graphics.FillRectangle(&background, 0, footerY, WINDOW_WIDTH, WINDOW_HEIGHT - FOOTER_Y);
+	ui::stroke(graphics, 0, static_cast<float>(footerY), WINDOW_WIDTH,
+		static_cast<float>(footerY), ui::separator);
 	if (!m_settingsOpen)
 	{
 		const bool configured = !m_settings.m_address.empty();
@@ -518,6 +682,13 @@ void RDApplication::drawForm(Gdiplus::Graphics &graphics) const
 		drawField(graphics, ADDRESS_Y, FORM_WIDTH, focus == m_address);
 		ui::text(graphics, Text(RID_KEY).c_str(), {FORM_X, 128, FORM_WIDTH, 22}, 14, ui::ink);
 		drawField(graphics, KEY_Y, FORM_WIDTH, focus == m_key);
+		if (m_advancedOpen)
+		{
+			ui::text(graphics, Text(RID_TLS_FINGERPRINT).c_str(), {FORM_X, 198, FORM_WIDTH, 22}, 14, ui::ink);
+			drawField(graphics, FINGERPRINT_Y, FORM_WIDTH, focus == m_fingerprint);
+			if (!IS_HOST)
+				ui::text(graphics, Text(RID_TRANSPORT).c_str(), {FORM_X, 266, FORM_WIDTH, 22}, 14, ui::ink);
+		}
 	}
 	else
 	{
@@ -532,7 +703,7 @@ void RDApplication::drawForm(Gdiplus::Graphics &graphics) const
 	{
 		const auto foreground = m_feedbackError ? ui::danger : ui::muted;
 		const float x = IS_HOST && m_active ? FORM_X + 124.0f : static_cast<float>(FORM_X);
-		const float y = m_settingsOpen ? 198.0f : 176.0f;
+		const float y = m_settingsOpen ? static_cast<float>(screenHeight() - 94) : 176.0f;
 		ui::text(graphics, m_feedback.c_str(), {x, y, WINDOW_WIDTH - FORM_X - x, 27}, 13, foreground);
 	}
 }
@@ -674,7 +845,7 @@ int RDApplication::run(HINSTANCE instance, int showCommand)
 	const int frameHeight = frame.bottom - frame.top;
 	m_scale = std::max(0.5f, std::min({dpi / 96.0f,
 		static_cast<float>(work.right - work.left - frameWidth - 20) / WINDOW_WIDTH,
-		static_cast<float>(work.bottom - work.top - frameHeight - 20) / WINDOW_HEIGHT}));
+		static_cast<float>(work.bottom - work.top - frameHeight - 20) / SETTINGS_HEIGHT}));
 
 	WNDCLASSEXW windowClass{};
 	windowClass.cbSize = sizeof(windowClass);
@@ -703,6 +874,8 @@ int RDApplication::run(HINSTANCE instance, int showCommand)
 	BOOL result = 0;
 	while ((result = GetMessageW(&message, nullptr, 0, 0)) > 0)
 	{
+		if (m_viewer && m_viewer->handleShortcut(message))
+			continue;
 		if (message.message == WM_KEYDOWN && (message.hwnd == window || IsChild(window, message.hwnd)))
 		{
 			const HWND focus = GetFocus();
@@ -711,7 +884,8 @@ int RDApplication::run(HINSTANCE instance, int showCommand)
 				openScreen(false);
 				continue;
 			}
-			if (message.wParam == VK_RETURN && (focus == m_code || focus == m_address || focus == m_key))
+			if (message.wParam == VK_RETURN
+				&& (focus == m_code || focus == m_address || focus == m_key || focus == m_fingerprint))
 			{
 				if (focus == m_code)
 					primaryAction();

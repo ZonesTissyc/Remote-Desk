@@ -9,7 +9,7 @@
 | Go 中转 | `relay.go`、`main.go` | TLS 接入、Key 校验、配对码路由、独立隧道和字节计数 |
 | Web 后台 | `web/src/App.vue`、`admin.go`、`store.go` | 浏览器管理界面、HTTPS API、Key 和用量持久化 |
 
-`relaystream.cpp` 管理 Windows TCP 和 Schannel TLS 流。`preferences.cpp` 管理两种桌面角色各自的设置，API Key 通过 DPAPI 保存。`strings.rc` 保存主要 UI 文案。
+`relaystream.cpp` 管理 Windows TCP 和 Schannel TLS 流，`kcpsocket.cpp` 负责 KCP 的 UDP 收发。`preferences.cpp` 管理两种桌面角色各自的设置，API Key 通过 DPAPI 保存。`strings.rc` 保存主要 UI 文案。
 
 ## 连接流程
 
@@ -74,6 +74,14 @@ OK <invitation-base64url>
 
 两个数据连接收到成功响应后进入双向字节转发，后续字节按原顺序传递。读取握手时已经缓存的后续数据也进入转发。RDP 内容由两端解析，Go 在转发阶段统计方向字节数。
 
+### KCP 数据通道
+
+新版被控端在 TCP 登记行末附加 `KCP`，新版主控在 TCP 加入行末附加 `AUTO`。当后台选择 KCP 且被控端支持时，中转返回 `USE KCP`。主控向同一个中转端口通过 KCP 建立 TLS 并重新发送普通 `JOIN`。中转经现有 TCP 控制连接发送 `OFFER <one-time-token> KCP`，被控端在 KCP 上建立 TLS 并发送普通 `ATTACH`。无法建立 KCP 时，主控使用 TCP 普通 `JOIN` 回退。两端都使用原有 TLS 证书信任或指纹校验。
+
+KCP 上的握手结束后，TLS 内每条数据帧使用两字节大端长度。长度 0 用于心跳，长度 65535 表示数据方向关闭，普通数据长度最多 32 KiB。中转每 10 秒向两端发送心跳，客户端收到后回送心跳。中转按每个方向的 RDP 数据字节计量。桌面两端到本机 Windows 共享组件的连接仍使用 TCP。
+
+主控手动选择 TCP 时直接使用 TCP 普通 `JOIN`。手动选择 KCP 时在 KCP 的 TLS 通道发送 `RD1 JOIN <api-key> <pair-code> KCP`，请求覆盖后台默认值。服务端仍校验 API Key、配对码及被控端能力。
+
 ### 凭证和配对
 
 - API Key 由 32 字节随机数编码后加 `rd_` 前缀，数据库保存其 SHA-256 哈希。
@@ -114,6 +122,7 @@ ERR <reason>
 | `offline` | 通知被控端失败 |
 | `timeout` | 等待数据接入超时 |
 | `offer` | 一次性凭证不存在或已经使用 |
+| `transport` | 当前模式、被控端能力或 ATTACH 通道与请求不匹配 |
 | `unavailable` | 随机数生成或数据库等服务内部操作失败 |
 
 ## Web 管理 API
@@ -130,6 +139,8 @@ API 位于后台 HTTPS 入口，路径前缀为 `/api/admin/`。请求和有内�
 | GET | `shares` | 空 | 在线共享列表 |
 | DELETE | `shares/{id}` | 共享字符串 ID | 结束相应共享 |
 | GET | `usage` | `key`、`from`、`through` 查询参数，均可省略 | 历史隧道记录，最多 200 条 |
+| GET | `transport` | 空 | 当前传输设置 |
+| PUT | `transport` | `{"mode":"tcp"}` 或 `{"mode":"kcp"}` | 保存传输设置，返回保存后的设置 |
 
 `key` 为正整数 Key ID，日期为 `YYYY-MM-DD`。未登录访问受保护接口返回 401，跨来源修改请求的 Origin 不匹配时返回 403，后台登录限流返回 429。
 
@@ -137,6 +148,6 @@ Cookie 名为 `remote_desk_admin`，路径为 `/api/admin/`，设置 Secure、Ht
 
 ## 持久化和字节口径
 
-SQLite 建立 `api_keys` 和 `usage` 两张表，开启 WAL，连接池最大连接数为 1。在线共享、待接入表、限流窗口和登录态都保存在进程内存。
+SQLite 保存 API Key、用量和传输设置，开启 WAL，连接池最大连接数为 1。在线共享、待接入表、限流窗口和登录态都保存在进程内存。
 
 `usage` 的 `toHost` 和 `toViewer` 是单条隧道成功写向被控、主控的应用数据字节。在线列表汇总当前仍挂在共享下的隧道。历史记录按隧道退出写入，累计全周期用量时需同时考虑历史和当前隧道，避免重复统计。

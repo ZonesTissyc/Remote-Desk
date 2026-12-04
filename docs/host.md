@@ -10,7 +10,7 @@
 4. 共享启动并完成中转登记后，窗口显示 8 位数字配对码。
 5. 点击「复制配对码」，发给需要连接的主控用户。
 
-桌面端证书配置方法见中转文档。API Key 用于分组和鉴权，配对码用于寻找本次共享，RDP invitation 由程序内部生成和传递。
+首次共享时，如果出现「核对中转证书」，请与管理员提供的指纹核对，完全一致后点击「信任并继续」。也可在「中转设置 → 高级设置」提前填写指纹。API Key 用于分组和鉴权，配对码用于寻找本次共享，RDP invitation 由程序内部生成和传递。
 
 后台显示的被控端名称取自 Windows 计算机名。
 
@@ -31,6 +31,7 @@
 | 配置键 | `HKEY_CURRENT_USER\Software\RemoteDesk\Host` |
 | 地址 | `RelayAddress` 字符串 |
 | Key | `ApiKey`，由当前用户的 Windows DPAPI 加密 |
+| 证书指纹 | `TlsSha256`，可在中转设置中填写并保存 |
 
 被控端支持与主控端相同的 `REMOTE_DESK_RELAY`、`REMOTE_DESK_API_KEY`、`REMOTE_DESK_TLS_SHA256` 环境变量。它们在程序启动时读取。
 

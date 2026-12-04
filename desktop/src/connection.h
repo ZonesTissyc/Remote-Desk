@@ -22,6 +22,7 @@ enum class RDTransportState
 {
 	Registered,
 	ViewerReady,
+	CertificateConfirmation,
 	Failed,
 	Ended
 };
@@ -31,6 +32,14 @@ struct RDTransportEvent
 	RDTransportState m_state = RDTransportState::Ended;
 	unsigned int m_generation = 0;
 	std::wstring m_value;
+	RDTransport m_transport = RDTransport::Tcp;
+};
+
+enum class RDTransportPreference
+{
+	Automatic,
+	Tcp,
+	Kcp
 };
 
 struct RDConnectionSettings
@@ -38,6 +47,7 @@ struct RDConnectionSettings
 	std::wstring m_address;
 	std::wstring m_apiKey;
 	std::wstring m_fingerprint;
+	RDTransportPreference m_transport = RDTransportPreference::Automatic;
 };
 
 class RDConnection
@@ -47,6 +57,7 @@ public:
 	~RDConnection();
 	void registerShare(const std::wstring &invitation, const std::wstring &listenAddress, unsigned short port);
 	void joinShare(const std::wstring &pairingCode);
+	unsigned long relayLatencyMilliseconds();
 	void cancel();
 
 private:
@@ -55,8 +66,11 @@ private:
 	void runSharer(const std::wstring &invitation, const std::wstring &listenAddress, unsigned short port);
 	void runViewer(const std::wstring &pairingCode);
 	void heartbeat(RDTlsStream &control);
-	std::shared_ptr<RDTlsStream> openRelay();
-	void post(RDTransportState state, const std::wstring &value = {});
+	std::shared_ptr<RDTlsStream> createRelay(RDTransport transport, std::wstring &error);
+	bool joinRelay(const std::wstring &pairingCode, std::shared_ptr<RDTlsStream> &relay,
+		std::string &response, RDTransport &transport, std::wstring &error);
+	void reportRelayFailure(RDTransport transport, const std::wstring &error);
+	void post(RDTransportState state, const std::wstring &value = {}, RDTransport transport = RDTransport::Tcp);
 
 	HWND m_window = nullptr;
 	unsigned int m_generation = 0;

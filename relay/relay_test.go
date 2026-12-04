@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	kcp "github.com/xtaci/kcp-go/v5"
 )
 
 type testPeer struct {
@@ -142,4 +144,124 @@ func TestTwoViewersAndRevocation(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+func TestTransportSwitch(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "transport.sqlite")
+	db, err := openStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.db.Close()
+	if mode, err := db.transport(); err != nil || mode != transportTCP {
+		t.Fatalf("new database transport = %q, %v", mode, err)
+	}
+	_, token, err := db.newKey("Transport test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tcp, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcp.Close()
+	udp, err := kcp.ListenWithOptions(tcp.Addr().String(), nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udp.Close()
+	gateway := newRelay(db)
+	go gateway.serve(tcp)
+	go gateway.serveTransport(kcpRelayListener{udp}, true)
+
+	address := tcp.Addr().String()
+	owner := dialTestPeer(t, address)
+	defer owner.Close()
+	owner.send("RD1 REGISTER " + token + " aG9zdA aW52aXRl KCP\n")
+	join := "RD1 JOIN " + token + " " + owner.line("OK ")
+	tcpViewer := dialTestPeer(t, address)
+	defer tcpViewer.Close()
+	tcpViewer.send(join + " AUTO\n")
+	tcpHost := dialTestPeer(t, address)
+	defer tcpHost.Close()
+	tcpHost.send("RD1 ATTACH " + owner.line("OFFER ") + "\n")
+	tcpHost.line("OK")
+	tcpViewer.line("OK aW52aXRl")
+
+	if err := db.setTransport(transportKCP); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := openStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mode, err := reopened.transport()
+	reopened.db.Close()
+	if err != nil || mode != transportKCP {
+		t.Fatalf("persisted transport = %q, %v", mode, err)
+	}
+	negotiation := dialTestPeer(t, address)
+	defer negotiation.Close()
+	negotiation.send(join + " AUTO\n")
+	negotiation.line("USE KCP")
+
+	dialKCP := func() testPeer {
+		conn, err := kcp.DialWithOptions(address, nil, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		conn.SetMtu(1200)
+		conn.SetDeadline(time.Now().Add(3 * time.Second))
+		return testPeer{Conn: conn, reader: bufio.NewReader(conn), test: t}
+	}
+	viewer := dialKCP()
+	defer viewer.Close()
+	viewer.send(join + "\n")
+	offer, suffix, ok := strings.Cut(owner.line("OFFER "), " ")
+	if !ok || suffix != "KCP" {
+		t.Fatalf("KCP offer has invalid suffix %q", suffix)
+	}
+	wrong := dialTestPeer(t, address)
+	defer wrong.Close()
+	wrong.send("RD1 ATTACH " + offer + "\n")
+	wrong.line("ERR transport")
+	host := dialKCP()
+	defer host.Close()
+	host.send("RD1 ATTACH " + offer + "\n")
+	host.line("OK")
+	viewer.line("OK aW52aXRl")
+
+	viewer.send("\x00\x00\x00\x05input")
+	host.data("\x00\x05input")
+	host.send("\x00\x05frame")
+	viewer.data("\x00\x05frame")
+	tcpHost.send("TCP still live")
+	tcpViewer.data("TCP still live")
+
+	if err := db.setTransport(transportTCP); err != nil {
+		t.Fatal(err)
+	}
+	host.send("\x00\x05frame")
+	viewer.data("\x00\x05frame")
+	viewer.send("\xff\xff")
+
+	defaultViewer := dialKCP()
+	defer defaultViewer.Close()
+	defaultViewer.send(join + "\n")
+	defaultViewer.line("ERR transport")
+	overrideViewer := dialKCP()
+	defer overrideViewer.Close()
+	overrideViewer.send(join + " KCP\n")
+	overrideOffer, suffix, ok := strings.Cut(owner.line("OFFER "), " ")
+	if !ok || suffix != "KCP" {
+		t.Fatalf("explicit KCP offer has invalid suffix %q", suffix)
+	}
+	overrideHost := dialKCP()
+	defer overrideHost.Close()
+	overrideHost.send("RD1 ATTACH " + overrideOffer + "\n")
+	overrideHost.line("OK")
+	overrideViewer.line("OK aW52aXRl")
+	overrideHost.send("\x00\x05frame")
+	overrideViewer.data("\x00\x05frame")
 }

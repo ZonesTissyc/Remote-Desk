@@ -5,10 +5,13 @@ type Key = { id: number; name: string; prefix: string; createdAt: string; lastUs
 type Activity = { keyId: number; host: string; startedAt: string; toHost: number; toViewer: number };
 type Share = Activity & { id: string; viewers: number };
 type Usage = Activity & { session: string; endedAt: string; reason: string };
-type Page = "keys" | "shares" | "usage";
+type Page = "keys" | "shares" | "usage" | "transport";
+type TransportMode = "tcp" | "kcp";
+type TransportSettings = { mode: TransportMode };
 
 const tabs: { id: Page; label: string }[] = [
   { id: "keys", label: "API Key" }, { id: "shares", label: "在线会话" }, { id: "usage", label: "使用记录" },
+  { id: "transport", label: "传输设置" },
 ];
 const page = ref<Page>("keys");
 const ready = ref(false);
@@ -25,6 +28,8 @@ const usage = ref<Usage[]>([]);
 const filterKey = ref("");
 const from = ref("");
 const through = ref("");
+const savedTransport = ref<TransportMode>();
+const selectedTransport = ref<TransportMode>();
 let refresh: number;
 
 async function api<T>(path: string, method = "GET", body?: object): Promise<T> {
@@ -54,6 +59,9 @@ async function request(action: () => Promise<void>) {
 async function load(selected: Page) {
   if (selected === "keys") keys.value = await api<Key[]>("keys");
   if (selected === "shares") shares.value = await api<Share[]>("shares");
+  if (selected === "transport") {
+    savedTransport.value = selectedTransport.value = (await api<TransportSettings>("transport")).mode;
+  }
   if (selected === "usage") {
     const params = new URLSearchParams();
     if (filterKey.value) params.set("key", filterKey.value);
@@ -84,8 +92,16 @@ async function createKey() {
 }
 
 function changePage(selected: Page) {
+  if (selected === "transport") savedTransport.value = selectedTransport.value = undefined;
   page.value = selected;
   void request(() => load(selected));
+}
+
+async function saveTransport() {
+  await request(async () => {
+    const settings = await api<TransportSettings>("transport", "PUT", { mode: selectedTransport.value });
+    savedTransport.value = selectedTransport.value = settings.mode;
+  });
 }
 
 function remove(path: string, prompt: string) {
@@ -203,6 +219,20 @@ onUnmounted(() => window.clearInterval(refresh));
             </tbody>
           </table>
         </div>
+      </section>
+      <section v-else-if="page === 'transport'">
+        <h1>传输设置</h1>
+        <p>更改在新连接时生效。客户端不支持 KCP 或 UDP 不可达时使用 TCP。</p>
+        <form class="toolbar" @submit.prevent="saveTransport">
+          <label>远控数据传输
+            <select v-model="selectedTransport" :disabled="busy || !savedTransport">
+              <option value="tcp">TCP</option>
+              <option value="kcp">KCP（UDP）</option>
+            </select>
+          </label>
+          <button class="primary" :disabled="busy || !savedTransport || selectedTransport === savedTransport">保存</button>
+          <span v-if="savedTransport" role="status">当前设置 {{ savedTransport === "kcp" ? "KCP（UDP）" : "TCP" }}</span>
+        </form>
       </section>
       <section v-else>
         <h1>使用记录</h1>
