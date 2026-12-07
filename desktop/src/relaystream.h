@@ -35,7 +35,7 @@ class RDSocket
 public:
 	RDSocket() = default;
 	~RDSocket();
-	bool connectTo(const std::wstring &host, unsigned short port);
+	bool connectTo(const std::wstring &host, unsigned short port, DWORD timeout = 5000);
 	bool listenLocal(unsigned short &port);
 	bool acceptOne(const std::atomic<bool> &cancelled, RDSocket &peer) const;
 	bool write(const char *data, int count) const;
@@ -55,7 +55,7 @@ class RDTlsStream
 public:
 	explicit RDTlsStream(RDTransport transport = RDTransport::Tcp);
 	~RDTlsStream();
-	bool connectTo(const std::wstring &address, const std::wstring &pin, std::wstring &error);
+	bool connectTo(const std::wstring &address, const std::wstring &pin, std::wstring &error, DWORD timeout = 0);
 	static std::wstring ReadPeerFingerprint(const std::wstring &address, RDTransport transport);
 	bool write(const char *data, int count);
 	bool writeLine(const std::string &line);
@@ -72,7 +72,7 @@ public:
 private:
 	RDTlsStream(const RDTlsStream &) = delete;
 	RDTlsStream &operator=(const RDTlsStream &) = delete;
-	bool connectTransport(const std::wstring &address, std::wstring &host);
+	bool connectTransport(const std::wstring &address, std::wstring &host, DWORD timeout = 0);
 	SECURITY_STATUS handshake(const std::wstring &host, bool pinned);
 	bool readPeerDigest(BYTE *digest, DWORD size);
 	bool verifyPin(const std::wstring &pin);

@@ -5,16 +5,20 @@
 
 #include <winsock2.h>
 #include <commctrl.h>
+#include <commdlg.h>
 #include <dwmapi.h>
 #include <ole2.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
+#include <future>
 #include <memory>
 
 #include "connection.h"
 #include "drawing.h"
+#include "filetransfer.h"
 #include "preferences.h"
 #include "resources.h"
 #include "screen.h"
@@ -34,8 +38,8 @@ constexpr wchar_t APP_CLASS[] = L"RemoteDesk.Pairing";
 
 constexpr int WINDOW_WIDTH = 610;
 constexpr int WINDOW_HEIGHT = 292;
-constexpr int BASIC_SETTINGS_HEIGHT = 304;
-constexpr int SETTINGS_HEIGHT = IS_HOST ? 368 : 428;
+constexpr int BASIC_SETTINGS_HEIGHT = 370;
+constexpr int SETTINGS_HEIGHT = IS_HOST ? 434 : 494;
 constexpr int FORM_X = 28;
 constexpr int FORM_WIDTH = WINDOW_WIDTH - 2 * FORM_X;
 constexpr int FIELD_HEIGHT = 38;
@@ -43,13 +47,21 @@ constexpr int ACTION_WIDTH = 104;
 constexpr int ACTION_X = WINDOW_WIDTH - FORM_X - ACTION_WIDTH;
 constexpr int CODE_WIDTH = FORM_WIDTH - ACTION_WIDTH - 12;
 constexpr int CODE_Y = 126;
-constexpr int ADDRESS_Y = 85;
-constexpr int KEY_Y = 155;
-constexpr int FINGERPRINT_Y = 225;
-constexpr int TRANSPORT_Y = 293;
+constexpr int PRESET_Y = 81;
+constexpr int PRESET_HEIGHT = 34;
+constexpr int ADDRESS_Y = 151;
+constexpr int KEY_Y = 221;
+constexpr int FINGERPRINT_Y = 291;
+constexpr int TRANSPORT_Y = 359;
 constexpr int FOOTER_Y = 236;
 constexpr int FOOTER_BUTTON_Y = 247;
 constexpr int FOOTER_BUTTON_HEIGHT = 34;
+constexpr size_t CUSTOM_RELAY = rd::RELAY_PRESETS.size();
+constexpr UINT_PTR RELAY_CHECK_TIMER = 1;
+constexpr UINT_PTR FILE_PROGRESS_TIMER = 2;
+constexpr UINT SESSION_DATA_EVENT = WM_APP + 9;
+constexpr size_t CLIPBOARD_TEXT_LIMIT = 64 * 1024;
+constexpr std::array<UINT, CUSTOM_RELAY + 1> RELAY_LABELS{RID_RELAY_PVE, RID_RELAY_WUHAN, RID_RELAY_CUSTOM};
 
 enum RDControlId
 {
@@ -63,7 +75,10 @@ enum RDControlId
 	CopyButtonId,
 	FingerprintId,
 	TransportId,
-	AdvancedButtonId
+	AdvancedButtonId,
+	RelayPresetId,
+	TestRelayButtonId,
+	SessionToolsButtonId
 };
 
 std::wstring Text(UINT id)
@@ -87,6 +102,95 @@ std::wstring Trim(std::wstring value)
 	if (start == std::wstring::npos)
 		return {};
 	return value.substr(start, value.find_last_not_of(L" \t\r\n") - start + 1);
+}
+
+std::wstring NormalizeFingerprint(std::wstring value)
+{
+	value.erase(std::remove_if(value.begin(), value.end(), [](wchar_t character) {
+		return character == L':' || character == L' ' || character == L'\t'
+			|| character == L'\r' || character == L'\n';
+	}), value.end());
+	return value;
+}
+
+bool IsValidFingerprint(const std::wstring &fingerprint)
+{
+	return fingerprint.size() == 64
+		&& fingerprint.find_first_not_of(L"0123456789abcdefABCDEF") == std::wstring::npos;
+}
+
+size_t RelayIndex(const std::wstring &address)
+{
+	for (size_t index = 0; index < rd::RELAY_PRESETS.size(); ++index)
+	{
+		if (address == rd::RELAY_PRESETS[index].m_address)
+			return index;
+	}
+	return CUSTOM_RELAY;
+}
+
+struct RDRelayCheckResult
+{
+	UINT m_label = RID_RELAY_UNTESTED;
+	unsigned long m_latency = 0;
+};
+
+RDRelayCheckResult CheckRelay(const rd::RDConnectionSettings &settings)
+{
+	rd::RDTlsStream stream;
+	std::wstring error;
+	if (!stream.connectTo(settings.m_address, settings.m_fingerprint, error, 2500))
+		return {static_cast<UINT>(error.compare(0, 3, L"TLS") == 0 ? RID_RELAY_TLS_ERROR : RID_RELAY_UNREACHABLE), 0};
+
+	stream.setReadTimeout(2500);
+	std::string response;
+	const auto start = std::chrono::steady_clock::now();
+	// Pairing codes contain only digits. This command checks the API Key without joining a share.
+	if (!stream.writeLine("RD1 JOIN " + rd::ToUtf8(settings.m_apiKey) + " -") || !stream.readLine(response))
+		return {RID_RELAY_UNREACHABLE, 0};
+	if (response == "ERR key")
+		return {RID_RELAY_KEY_ERROR, 0};
+	if (response != "ERR code")
+		return {static_cast<UINT>(response == "ERR rate" ? RID_RATE_LIMIT : RID_RELAY_UNREACHABLE), 0};
+
+	const auto elapsed = std::chrono::steady_clock::now() - start;
+	const auto milliseconds = std::chrono::ceil<std::chrono::milliseconds>(elapsed).count();
+	return {RID_RELAY_REACHABLE, static_cast<unsigned long>(milliseconds)};
+}
+
+struct RDRelayRow
+{
+	rd::RDConnectionSettings m_settings;
+	RDRelayCheckResult m_result;
+	std::future<RDRelayCheckResult> m_check;
+	unsigned int m_revision = 0;
+	unsigned int m_checkRevision = 0;
+};
+
+struct RDSessionEvent
+{
+	unsigned int m_generation;
+	std::wstring m_data;
+};
+
+std::wstring SelectFile(HWND parent, const std::wstring &name = {})
+{
+	std::array<wchar_t, 32768> path{};
+	std::copy_n(name.begin(), std::min(name.size(), path.size() - 1), path.begin());
+	OPENFILENAMEW dialog{};
+	dialog.lStructSize = sizeof(dialog);
+	dialog.hwndOwner = parent;
+	dialog.lpstrFile = path.data();
+	dialog.nMaxFile = static_cast<DWORD>(path.size());
+	dialog.Flags = OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST;
+	if (name.empty())
+	{
+		dialog.lpstrTitle = L"选择要发送的文件";
+		dialog.Flags |= OFN_FILEMUSTEXIST;
+		return GetOpenFileNameW(&dialog) ? std::wstring(path.data()) : std::wstring{};
+	}
+	dialog.lpstrTitle = L"选择接收文件的保存位置";
+	return GetSaveFileNameW(&dialog) ? std::wstring(path.data()) : std::wstring{};
 }
 
 std::wstring StatusCode(HRESULT result)
@@ -148,12 +252,30 @@ private:
 	int screenHeight() const;
 	void showFeedback(const std::wstring &text, bool error = false);
 	void saveSettings();
+	void showRelayDraft();
+	rd::RDConnectionSettings relayDraft() const;
+	void selectRelay();
+	void startRelayCheck(size_t index);
+	void pollRelayChecks();
+	void drawRelayRow(const DRAWITEMSTRUCT &item) const;
 	void confirmRelayCertificate(const std::wstring &fingerprint);
 	void primaryAction();
 	void stop();
 	void receiveTransport(LPARAM lParam);
 	void receiveScreen(WPARAM wParam, LPARAM lParam);
 	void copyCode();
+	void showSessionTools();
+	void handleFullscreenFile(HWND viewer);
+	void startFileTransfer();
+	HWND sessionDialogOwner() const;
+	void postSession(std::wstring_view data);
+	void receiveSession(const RDSessionEvent &event);
+	bool sendSession(std::wstring_view data) const;
+	void updateClipboard();
+	void applyClipboard();
+	bool canShareClipboard() const;
+	void acceptFile(const rd::RDFileOffer &offer);
+	void updateFileProgress();
 	void updateButtons();
 	void command(WPARAM wParam);
 	void drawFooter(Gdiplus::Graphics &graphics) const;
@@ -167,6 +289,8 @@ private:
 	HWND m_code = nullptr;
 	HWND m_primary = nullptr;
 	HWND m_settingsButton = nullptr;
+	HWND m_relayPreset = nullptr;
+	HWND m_testRelay = nullptr;
 	HWND m_address = nullptr;
 	HWND m_key = nullptr;
 	HWND m_fingerprint = nullptr;
@@ -175,15 +299,30 @@ private:
 	HWND m_save = nullptr;
 	HWND m_back = nullptr;
 	HWND m_copy = nullptr;
+	HWND m_sessionTools = nullptr;
 	HFONT m_editFont = nullptr;
 	float m_scale = 1;
 	bool m_settingsOpen = false;
 	bool m_advancedOpen = false;
 	bool m_feedbackError = false;
 	bool m_active = false;
+	bool m_loadingRelay = false;
 	unsigned int m_generation = 0;
 	unsigned int m_viewers = 0;
+	unsigned int m_sessionPeer = 0;
+	DWORD m_clipboardSequence = 0;
+	bool m_listeningClipboard = false;
+	bool m_sessionReady = false;
+	bool m_clipboardEnabled = !IS_HOST;
+	bool m_remoteClipboard = false;
+	bool m_receivingClipboard = false;
+	bool m_promptingForFile = false;
+	std::wstring m_clipboardBuffer;
+	std::wstring m_sessionCode;
+	std::unique_ptr<rd::RDFileTransfer> m_file;
 	rd::RDConnectionSettings m_settings;
+	size_t m_relayIndex = CUSTOM_RELAY;
+	std::array<RDRelayRow, CUSTOM_RELAY + 1> m_relays;
 	std::wstring m_feedback;
 	std::unique_ptr<rd::RDConnection> m_connection;
 	std::unique_ptr<rd::RDScreenHost> m_sharer;
@@ -236,11 +375,27 @@ bool RDApplication::createControls()
 		ACTION_WIDTH, FIELD_HEIGHT);
 	m_settingsButton = addButton(SettingsButtonId, RID_SETTINGS, ACTION_X, FOOTER_BUTTON_Y,
 		ACTION_WIDTH, FOOTER_BUTTON_HEIGHT);
+	m_relayPreset = CreateWindowExW(0, L"COMBOBOX", nullptr,
+		WS_CHILD | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS,
+		pixels(FORM_X), pixels(PRESET_Y), pixels(FORM_WIDTH - ACTION_WIDTH - 12), pixels(172), m_window,
+		reinterpret_cast<HMENU>(static_cast<INT_PTR>(RelayPresetId)), m_instance, nullptr);
+	if (m_relayPreset)
+	{
+		SendMessageW(m_relayPreset, WM_SETFONT, reinterpret_cast<WPARAM>(m_editFont), FALSE);
+		SendMessageW(m_relayPreset, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), pixels(PRESET_HEIGHT - 6));
+		SendMessageW(m_relayPreset, CB_SETITEMHEIGHT, 0, pixels(PRESET_HEIGHT));
+		for (UINT label : RELAY_LABELS)
+			SendMessageW(m_relayPreset, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Text(label).c_str()));
+	}
+	m_testRelay = addButton(TestRelayButtonId, RID_RELAY_TEST, ACTION_X, PRESET_Y, ACTION_WIDTH, PRESET_HEIGHT);
 	m_address = addEdit(RelayAddressId, ADDRESS_Y, FORM_WIDTH, RID_ADDRESS_ENTRY);
 	m_key = addEdit(ApiKeyId, KEY_Y, FORM_WIDTH, 0, ES_PASSWORD);
 	m_fingerprint = addEdit(FingerprintId, FINGERPRINT_Y, FORM_WIDTH, RID_TLS_FINGERPRINT_HINT);
 	if (IS_HOST)
+	{
 		m_copy = addButton(CopyButtonId, RID_COPY, FORM_X, 174, 112, 32);
+		m_sessionTools = addButton(SessionToolsButtonId, RID_SESSION_TOOLS, FORM_X + 124, 174, 112, 32);
+	}
 	else
 	{
 		m_transport = CreateWindowExW(0, L"COMBOBOX", nullptr, WS_CHILD | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST,
@@ -257,8 +412,10 @@ bool RDApplication::createControls()
 	m_back = addButton(BackButtonId, RID_BACK, ACTION_X - 91, FOOTER_BUTTON_Y, 80, FOOTER_BUTTON_HEIGHT);
 	m_save = addButton(SaveButtonId, RID_SAVE, ACTION_X, FOOTER_BUTTON_Y, ACTION_WIDTH, FOOTER_BUTTON_HEIGHT);
 	if (!m_editFont || !m_code || !m_primary || !m_settingsButton || !m_address || !m_key || !m_save
-		|| !m_back || !m_fingerprint || !m_advanced || (IS_HOST ? !m_copy : !m_transport))
+		|| !m_back || !m_fingerprint || !m_advanced || !m_relayPreset || !m_testRelay
+		|| (IS_HOST ? !m_copy || !m_sessionTools : !m_transport))
 		return false;
+	m_listeningClipboard = AddClipboardFormatListener(m_window) != FALSE;
 	openScreen(false);
 	return true;
 }
@@ -270,14 +427,25 @@ void RDApplication::openScreen(bool settings)
 	m_feedback.clear();
 	if (settings)
 	{
-		SetWindowTextW(m_address, m_settings.m_address.c_str());
-		SetWindowTextW(m_key, m_settings.m_apiKey.c_str());
-		SetWindowTextW(m_fingerprint, m_settings.m_fingerprint.c_str());
-		if (m_transport)
-			SendMessageW(m_transport, CB_SETCURSEL, static_cast<WPARAM>(m_settings.m_transport), 0);
+		m_relayIndex = RelayIndex(m_settings.m_address);
+		for (size_t index = 0; index < m_relays.size(); ++index)
+		{
+			auto &row = m_relays[index];
+			row.m_settings = index == CUSTOM_RELAY ? rd::LoadCustomRelay(IS_HOST)
+				: rd::LoadRelayPreset(rd::RELAY_PRESETS[index]);
+			row.m_settings.m_transport = m_settings.m_transport;
+			if (index == m_relayIndex && (!m_settings.m_apiKey.empty() || index == CUSTOM_RELAY))
+				row.m_settings = m_settings;
+			++row.m_revision;
+			row.m_result = {};
+		}
+		SendMessageW(m_relayPreset, CB_SETCURSEL, m_relayIndex, 0);
+		showRelayDraft();
+		for (size_t index = 0; index < m_relays.size(); ++index)
+			startRelayCheck(index);
 	}
 	layoutScreen();
-	SetFocus(settings ? m_address : IS_HOST ? m_primary : m_code);
+	SetFocus(settings ? m_relayPreset : IS_HOST ? m_primary : m_code);
 }
 
 int RDApplication::screenHeight() const
@@ -291,7 +459,7 @@ void RDApplication::layoutScreen()
 {
 	for (HWND control : {m_code, m_primary, m_settingsButton})
 		ShowWindow(control, m_settingsOpen ? SW_HIDE : SW_SHOW);
-	for (HWND control : {m_address, m_key, m_advanced, m_save, m_back})
+	for (HWND control : {m_relayPreset, m_testRelay, m_address, m_key, m_advanced, m_save, m_back})
 		ShowWindow(control, m_settingsOpen ? SW_SHOW : SW_HIDE);
 	ShowWindow(m_fingerprint, m_advancedOpen ? SW_SHOW : SW_HIDE);
 	if (m_transport)
@@ -326,28 +494,107 @@ void RDApplication::showFeedback(const std::wstring &text, bool error)
 	redraw();
 }
 
-void RDApplication::saveSettings()
+void RDApplication::showRelayDraft()
 {
-	auto settings = m_settings;
+	m_loadingRelay = true;
+	const auto &settings = m_relays[m_relayIndex].m_settings;
+	SendMessageW(m_address, EM_SETREADONLY, m_relayIndex != CUSTOM_RELAY, 0);
+	SetWindowTextW(m_address, settings.m_address.c_str());
+	SetWindowTextW(m_key, settings.m_apiKey.c_str());
+	SetWindowTextW(m_fingerprint, settings.m_fingerprint.c_str());
+	if (m_transport)
+		SendMessageW(m_transport, CB_SETCURSEL, static_cast<WPARAM>(settings.m_transport), 0);
+	m_loadingRelay = false;
+}
+
+rd::RDConnectionSettings RDApplication::relayDraft() const
+{
+	auto settings = m_relays[m_relayIndex].m_settings;
 	settings.m_address = Trim(ReadEdit(m_address));
 	settings.m_apiKey = Trim(ReadEdit(m_key));
-	settings.m_fingerprint = Trim(ReadEdit(m_fingerprint));
+	auto fingerprint = NormalizeFingerprint(ReadEdit(m_fingerprint));
+	if (settings.m_address.empty() || (settings.m_address != m_relays[m_relayIndex].m_settings.m_address
+		&& CompareStringOrdinal(fingerprint.c_str(), -1, settings.m_fingerprint.c_str(), -1, TRUE) == CSTR_EQUAL))
+		fingerprint.clear();
+	settings.m_fingerprint = std::move(fingerprint);
 	if (m_transport)
 	{
 		const auto selection = SendMessageW(m_transport, CB_GETCURSEL, 0, 0);
 		if (selection != CB_ERR)
 			settings.m_transport = static_cast<rd::RDTransportPreference>(selection);
 	}
-	auto &fingerprint = settings.m_fingerprint;
-	fingerprint.erase(std::remove_if(fingerprint.begin(), fingerprint.end(), [](wchar_t character) {
-		return character == L':' || character == L' ' || character == L'\t'
-			|| character == L'\r' || character == L'\n';
-	}), fingerprint.end());
-	if (settings.m_address != m_settings.m_address
-		&& CompareStringOrdinal(fingerprint.c_str(), -1, m_settings.m_fingerprint.c_str(), -1, TRUE) == CSTR_EQUAL)
-		fingerprint.clear();
-	if (!fingerprint.empty() && (fingerprint.size() != 64
-		|| fingerprint.find_first_not_of(L"0123456789abcdefABCDEF") != std::wstring::npos))
+	return settings;
+}
+
+void RDApplication::selectRelay()
+{
+	const auto selection = SendMessageW(m_relayPreset, CB_GETCURSEL, 0, 0);
+	if (selection == CB_ERR || static_cast<size_t>(selection) == m_relayIndex)
+		return;
+	m_relays[m_relayIndex].m_settings = relayDraft();
+	m_relayIndex = static_cast<size_t>(selection);
+	m_feedback.clear();
+	showRelayDraft();
+	redraw();
+}
+
+void RDApplication::startRelayCheck(size_t index)
+{
+	auto &row = m_relays[index];
+	if (row.m_check.valid())
+		return;
+	const auto settings = index == m_relayIndex ? relayDraft() : row.m_settings;
+	if (settings.m_address.empty() || settings.m_apiKey.empty())
+		row.m_result = {RID_RELAY_KEY_REQUIRED, 0};
+	else if (settings.m_apiKey.find_first_of(L" \t\r\n") != std::wstring::npos)
+		row.m_result = {RID_RELAY_KEY_ERROR, 0};
+	else if (!settings.m_fingerprint.empty() && !IsValidFingerprint(settings.m_fingerprint))
+		row.m_result = {RID_RELAY_TLS_ERROR, 0};
+	else
+	{
+		row.m_checkRevision = row.m_revision;
+		row.m_result = {RID_RELAY_TESTING, 0};
+		row.m_check = std::async(std::launch::async, CheckRelay, settings);
+		SetTimer(m_window, RELAY_CHECK_TIMER, 100, nullptr);
+	}
+	InvalidateRect(m_relayPreset, nullptr, TRUE);
+}
+
+void RDApplication::pollRelayChecks()
+{
+	bool pending = false;
+	for (size_t index = 0; index < m_relays.size(); ++index)
+	{
+		auto &row = m_relays[index];
+		if (!row.m_check.valid())
+			continue;
+		if (row.m_check.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)
+		{
+			pending = true;
+			continue;
+		}
+		const auto result = row.m_check.get();
+		if (row.m_checkRevision == row.m_revision)
+			row.m_result = result;
+		else if (m_settingsOpen)
+		{
+			startRelayCheck(index);
+			pending = pending || row.m_check.valid();
+		}
+	}
+	if (!pending)
+		KillTimer(m_window, RELAY_CHECK_TIMER);
+	InvalidateRect(m_relayPreset, nullptr, TRUE);
+	COMBOBOXINFO combo{sizeof(combo)};
+	if (GetComboBoxInfo(m_relayPreset, &combo))
+		InvalidateRect(combo.hwndList, nullptr, TRUE);
+}
+
+void RDApplication::saveSettings()
+{
+	auto settings = relayDraft();
+	const auto &fingerprint = settings.m_fingerprint;
+	if (!fingerprint.empty() && !IsValidFingerprint(fingerprint))
 	{
 		m_advancedOpen = true;
 		layoutScreen();
@@ -355,8 +602,6 @@ void RDApplication::saveSettings()
 		showFeedback(Text(RID_TLS_FINGERPRINT_INVALID), true);
 		return;
 	}
-	if (settings.m_address.empty())
-		fingerprint.clear();
 	if (settings.m_address.empty() != settings.m_apiKey.empty())
 	{
 		SetFocus(settings.m_address.empty() ? m_address : m_key);
@@ -369,7 +614,11 @@ void RDApplication::saveSettings()
 		showFeedback(Text(RID_CONFIG_BAD_KEY), true);
 		return;
 	}
-	if (!rd::SavePreferences(IS_HOST, settings))
+	const auto &custom = m_relays[CUSTOM_RELAY].m_settings;
+	const auto activeIndex = RelayIndex(settings.m_address);
+	const bool saved = activeIndex == CUSTOM_RELAY ? rd::SaveCustomRelay(IS_HOST, settings)
+		: rd::SaveCustomRelay(IS_HOST, custom) && rd::SaveRelayPreset(rd::RELAY_PRESETS[activeIndex], settings);
+	if (!saved || !rd::SavePreferences(IS_HOST, settings))
 	{
 		showFeedback(Text(RID_CONFIG_SAVE_FAILED), true);
 		return;
@@ -411,6 +660,7 @@ void RDApplication::primaryAction()
 	if (IS_HOST)
 	{
 		m_sharer = std::make_unique<rd::RDScreenHost>();
+		m_sharer->setSessionReceiver([this](std::wstring_view data) { postSession(data); });
 		const HRESULT result = m_sharer->start(m_window, invitation, listenAddress, port);
 		if (FAILED(result))
 		{
@@ -419,6 +669,7 @@ void RDApplication::primaryAction()
 			return;
 		}
 	}
+	m_sessionCode = code;
 	m_connection = std::make_unique<rd::RDConnection>(m_window, ++m_generation, m_settings);
 	if (IS_HOST)
 		m_connection->registerShare(invitation, listenAddress, port);
@@ -431,6 +682,15 @@ void RDApplication::primaryAction()
 void RDApplication::stop()
 {
 	++m_generation;
+	++m_sessionPeer;
+	KillTimer(m_window, FILE_PROGRESS_TIMER);
+	m_file.reset();
+	m_sessionCode.clear();
+	m_sessionReady = false;
+	m_clipboardEnabled = !IS_HOST;
+	m_remoteClipboard = false;
+	m_receivingClipboard = false;
+	m_clipboardBuffer.clear();
 	m_viewer.reset();
 	if (m_connection)
 		m_connection->cancel();
@@ -480,7 +740,9 @@ void RDApplication::confirmRelayCertificate(const std::wstring &fingerprint)
 
 	auto settings = m_settings;
 	settings.m_fingerprint = fingerprint;
-	if (!rd::SavePreferences(IS_HOST, settings))
+	const auto index = RelayIndex(settings.m_address);
+	const bool savedPreset = index == CUSTOM_RELAY || rd::SaveRelayPreset(rd::RELAY_PRESETS[index], settings);
+	if (!savedPreset || !rd::SavePreferences(IS_HOST, settings))
 	{
 		showFeedback(Text(RID_CONFIG_SAVE_FAILED), true);
 		return;
@@ -498,6 +760,7 @@ void RDApplication::receiveTransport(LPARAM lParam)
 	{
 	case rd::RDTransportState::Registered:
 		SetWindowTextW(m_code, event->m_value.c_str());
+		m_sessionCode = event->m_value;
 		m_active = true;
 		showFeedback(Text(RID_WAITING_VIEWERS));
 		updateButtons();
@@ -508,6 +771,7 @@ void RDApplication::receiveTransport(LPARAM lParam)
 		m_viewerConnectionDetails = std::wstring(L"   |   ") + protocol + L"   |   "
 			+ Text(RID_VIEWER_RELAY) + L" " + m_settings.m_address;
 		m_viewer = std::make_unique<rd::RDScreenViewer>();
+		m_viewer->setSessionReceiver([this](std::wstring_view data) { postSession(data); });
 		const HRESULT result = m_viewer->open(m_window, m_instance, Text(RID_VIEWER_TITLE), event->m_value,
 			Text(RID_VIEWER_CONNECTING) + m_viewerConnectionDetails);
 		if (FAILED(result))
@@ -607,6 +871,328 @@ void RDApplication::copyCode()
 	if (memory)
 		GlobalFree(memory);
 	CloseClipboard();
+	m_clipboardSequence = GetClipboardSequenceNumber();
+}
+
+void RDApplication::postSession(std::wstring_view data)
+{
+	auto event = std::make_unique<RDSessionEvent>(RDSessionEvent{m_generation, std::wstring(data)});
+	if (PostMessageW(m_window, SESSION_DATA_EVENT, 0, reinterpret_cast<LPARAM>(event.get())))
+		event.release();
+}
+
+bool RDApplication::sendSession(std::wstring_view data) const
+{
+	return IS_HOST ? m_sharer && m_sharer->sendSessionMessage(data)
+		: m_viewer && m_viewer->sendSessionMessage(data);
+}
+
+bool RDApplication::canShareClipboard() const
+{
+	return m_sessionReady && m_clipboardEnabled && (IS_HOST || m_remoteClipboard);
+}
+
+void RDApplication::updateClipboard()
+{
+	const auto sequence = GetClipboardSequenceNumber();
+	if (!canShareClipboard() || sequence == m_clipboardSequence || !OpenClipboard(m_window))
+		return;
+	std::wstring value;
+	HANDLE memory = GetClipboardData(CF_UNICODETEXT);
+	if (memory)
+	{
+		const auto *text = static_cast<const wchar_t *>(GlobalLock(memory));
+		if (text)
+		{
+			const size_t capacity = std::min(CLIPBOARD_TEXT_LIMIT + 1, GlobalSize(memory) / sizeof(wchar_t));
+			const auto *end = std::find(text, text + capacity, L'\0');
+			if (end != text + capacity)
+				value.assign(text, end);
+			GlobalUnlock(memory);
+		}
+	}
+	CloseClipboard();
+	m_clipboardSequence = sequence;
+	if (value.empty() || !sendSession(L"C0"))
+		return;
+	const size_t chunk = rd::SESSION_MESSAGE_LIMIT - 2;
+	for (size_t start = 0; start < value.size();)
+	{
+		size_t count = std::min(chunk, value.size() - start);
+		if (start + count < value.size() && IS_HIGH_SURROGATE(value[start + count - 1]))
+			--count;
+		if (!sendSession(L"C+" + value.substr(start, count)))
+			return;
+		start += count;
+	}
+	sendSession(L"C!");
+}
+
+void RDApplication::applyClipboard()
+{
+	if (m_clipboardBuffer.empty() || !OpenClipboard(m_window))
+		return;
+	const auto size = (m_clipboardBuffer.size() + 1) * sizeof(wchar_t);
+	HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, size);
+	void *target = memory ? GlobalLock(memory) : nullptr;
+	if (target)
+	{
+		std::memcpy(target, m_clipboardBuffer.c_str(), size);
+		GlobalUnlock(memory);
+		if (EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, memory))
+			memory = nullptr;
+	}
+	if (memory)
+		GlobalFree(memory);
+	CloseClipboard();
+	m_clipboardSequence = GetClipboardSequenceNumber();
+}
+
+void RDApplication::receiveSession(const RDSessionEvent &event)
+{
+	if (event.m_generation != m_generation || !m_connection)
+		return;
+	const std::wstring_view data(event.m_data);
+	if (IS_HOST && data.empty())
+	{
+		++m_sessionPeer;
+		m_sessionReady = false;
+		m_clipboardEnabled = false;
+		m_receivingClipboard = false;
+		m_clipboardBuffer.clear();
+		if (m_file && m_file->isBusy())
+			m_file->cancel();
+		updateButtons();
+		return;
+	}
+	if ((IS_HOST && data == L"HELLO") || (!IS_HOST && data == L"AVAILABLE"))
+	{
+		const bool first = !m_sessionReady;
+		m_sessionReady = true;
+		if (IS_HOST)
+		{
+			sendSession(L"AVAILABLE");
+			sendSession(m_clipboardEnabled ? L"CLIP 1" : L"CLIP 0");
+		}
+		else if (first)
+		{
+			sendSession(L"HELLO");
+			m_viewer->showSessionTools(true);
+		}
+		updateButtons();
+		return;
+	}
+	if (!m_sessionReady)
+		return;
+	if (!IS_HOST && (data == L"CLIP 1" || data == L"CLIP 0"))
+	{
+		m_remoteClipboard = data == L"CLIP 1";
+		m_receivingClipboard = false;
+		m_clipboardBuffer.clear();
+		return;
+	}
+	if (data.substr(0, 3) == L"FA " || data.substr(0, 3) == L"FR ")
+	{
+		if (m_file)
+			m_file->resolveOffer(data.substr(3), data[1] == L'A');
+		return;
+	}
+	rd::RDFileOffer offer;
+	if (rd::DecodeFileOffer(data, offer))
+	{
+		acceptFile(offer);
+		return;
+	}
+	if (!canShareClipboard())
+		return;
+	if (data == L"C0")
+	{
+		m_receivingClipboard = true;
+		m_clipboardBuffer.clear();
+	}
+	else if (data == L"C!" && m_receivingClipboard)
+	{
+		m_receivingClipboard = false;
+		applyClipboard();
+		m_clipboardBuffer.clear();
+	}
+	else if (m_receivingClipboard && data.substr(0, 2) == L"C+")
+	{
+		if (data.size() - 2 <= CLIPBOARD_TEXT_LIMIT - m_clipboardBuffer.size()
+			&& data.find(L'\0', 2) == std::wstring_view::npos)
+			m_clipboardBuffer.append(data.substr(2));
+		else
+		{
+			m_receivingClipboard = false;
+			m_clipboardBuffer.clear();
+		}
+	}
+}
+
+void RDApplication::acceptFile(const rd::RDFileOffer &offer)
+{
+	if (m_promptingForFile || (m_file && m_file->isBusy()))
+	{
+		sendSession(L"FR " + offer.m_token);
+		return;
+	}
+	const auto generation = m_generation;
+	const auto peer = m_sessionPeer;
+	m_promptingForFile = true;
+	const auto title = Text(RID_FILE_RECEIVE);
+	const auto question = Text(RID_FILE_OFFER) + L"\n\n" + offer.m_name + L"\n"
+		+ std::to_wstring(offer.m_size) + L" bytes";
+	const auto choice = MessageBoxW(sessionDialogOwner(), question.c_str(), title.c_str(), MB_OKCANCEL | MB_ICONINFORMATION);
+	std::wstring path;
+	if (choice == IDOK && generation == m_generation && peer == m_sessionPeer)
+		path = SelectFile(sessionDialogOwner(), offer.m_name);
+	m_promptingForFile = false;
+	if (generation != m_generation || peer != m_sessionPeer || !m_sessionReady)
+		return;
+	if (!path.empty() && GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES)
+	{
+		showFeedback(Text(RID_FILE_EXISTS), true);
+		path.clear();
+	}
+	if (path.empty())
+	{
+		sendSession(L"FR " + offer.m_token);
+		return;
+	}
+	if (!m_file)
+		m_file = std::make_unique<rd::RDFileTransfer>();
+	if (m_file->receive(m_settings, m_sessionCode, path, offer))
+	{
+		if (!sendSession(L"FA " + offer.m_token))
+			m_file->cancel();
+		if (m_viewer)
+			m_viewer->setFileTransferActive(true);
+		SetTimer(m_window, FILE_PROGRESS_TIMER, 200, nullptr);
+	}
+}
+
+HWND RDApplication::sessionDialogOwner() const
+{
+	return m_viewer ? m_viewer->window() : m_window;
+}
+
+void RDApplication::showSessionTools()
+{
+	if (!m_sessionReady || m_promptingForFile)
+		return;
+	const auto generation = m_generation;
+	const auto peer = m_sessionPeer;
+	const bool busy = m_file && m_file->isBusy();
+	const bool clipboardAvailable = IS_HOST || m_remoteClipboard;
+	const auto title = Text(RID_SESSION_TOOLS);
+	const auto heading = Text(RID_FILE_ACTIONS);
+	const auto fileLabel = Text(busy ? RID_FILE_PAUSE : RID_FILE_SEND);
+	const auto clipboardLabel = Text(m_clipboardEnabled ? RID_CLIPBOARD_DISABLE : RID_CLIPBOARD_ENABLE);
+	const TASKDIALOG_BUTTON buttons[]{{100, fileLabel.c_str()}, {101, clipboardLabel.c_str()}};
+	TASKDIALOGCONFIG dialog{};
+	dialog.cbSize = sizeof(dialog);
+	dialog.hwndParent = sessionDialogOwner();
+	dialog.dwCommonButtons = TDCBF_CANCEL_BUTTON;
+	dialog.pszWindowTitle = title.c_str();
+	dialog.pszMainInstruction = heading.c_str();
+	dialog.cButtons = clipboardAvailable ? 2 : 1;
+	dialog.pButtons = buttons;
+	int choice = 0;
+	if (FAILED(TaskDialogIndirect(&dialog, &choice, nullptr, nullptr)) || generation != m_generation
+		|| peer != m_sessionPeer || !m_sessionReady)
+		return;
+	if (choice == 101)
+	{
+		m_clipboardEnabled = !m_clipboardEnabled;
+		m_receivingClipboard = false;
+		m_clipboardBuffer.clear();
+		m_clipboardSequence = GetClipboardSequenceNumber();
+		if (IS_HOST)
+			sendSession(m_clipboardEnabled ? L"CLIP 1" : L"CLIP 0");
+		showFeedback(Text(canShareClipboard() ? RID_CLIPBOARD_ON : RID_CLIPBOARD_OFF));
+	}
+	else if (choice == 100 && busy)
+	{
+		if (m_file)
+			m_file->cancel();
+	}
+	else if (choice == 100)
+		startFileTransfer();
+}
+
+void RDApplication::handleFullscreenFile(HWND viewer)
+{
+	if (!m_sessionReady || m_promptingForFile || !m_viewer || m_viewer->window() != viewer)
+		return;
+	if (m_file && m_file->isBusy())
+		m_file->cancel();
+	else
+		startFileTransfer();
+}
+
+void RDApplication::startFileTransfer()
+{
+	if (!m_sessionReady || m_promptingForFile || (m_file && m_file->isBusy()))
+		return;
+	const auto generation = m_generation;
+	const auto peer = m_sessionPeer;
+	m_promptingForFile = true;
+	const auto path = SelectFile(sessionDialogOwner());
+	m_promptingForFile = false;
+	if (path.empty() || generation != m_generation || peer != m_sessionPeer || !m_sessionReady)
+		return;
+	if (!m_file)
+		m_file = std::make_unique<rd::RDFileTransfer>();
+	if (m_file->send(m_settings, m_sessionCode, path))
+	{
+		if (m_viewer)
+			m_viewer->setFileTransferActive(true);
+		SetTimer(m_window, FILE_PROGRESS_TIMER, 200, nullptr);
+	}
+}
+
+void RDApplication::updateFileProgress()
+{
+	if (!m_file)
+		return;
+	rd::RDFileOffer offer;
+	if (m_file->takeOffer(offer) && !sendSession(rd::EncodeFileOffer(offer)))
+		m_file->cancel();
+	const auto progress = m_file->progress();
+	UINT label = RID_FILE_INTERRUPTED;
+	switch (progress.m_state)
+	{
+	case rd::RDFileState::Preparing: label = RID_FILE_PREPARE; break;
+	case rd::RDFileState::Offered: label = RID_FILE_WAIT; break;
+	case rd::RDFileState::Transferring: label = RID_FILE_PROGRESS; break;
+	case rd::RDFileState::Verifying: label = RID_FILE_VERIFY; break;
+	case rd::RDFileState::Complete: label = RID_FILE_DONE; break;
+	case rd::RDFileState::Rejected: label = RID_FILE_REJECTED; break;
+	case rd::RDFileState::Corrupt: label = RID_FILE_CORRUPT; break;
+	default: break;
+	}
+	auto status = Text(label);
+	if (label == RID_FILE_PROGRESS)
+	{
+		wchar_t formatted[48]{};
+		const auto percent = progress.m_total
+			? static_cast<unsigned int>(100.0 * static_cast<double>(progress.m_done) / static_cast<double>(progress.m_total))
+			: 0;
+		swprintf_s(formatted, status.c_str(), percent);
+		status = formatted;
+	}
+	if (status != m_feedback)
+	{
+		showFeedback(status, label == RID_FILE_INTERRUPTED || label == RID_FILE_CORRUPT);
+		if (m_viewer)
+			m_viewer->setConnectionInfo(status + m_viewerConnectionDetails);
+	}
+	if (!m_file->isBusy())
+	{
+		if (m_viewer)
+			m_viewer->setFileTransferActive(false);
+		KillTimer(m_window, FILE_PROGRESS_TIMER);
+	}
 }
 
 void RDApplication::updateButtons()
@@ -618,16 +1204,32 @@ void RDApplication::updateButtons()
 	SendMessageW(m_code, EM_SETREADONLY, IS_HOST || m_connection != nullptr, 0);
 	if (m_copy)
 		ShowWindow(m_copy, m_active && !m_settingsOpen ? SW_SHOW : SW_HIDE);
+	if (m_sessionTools)
+		ShowWindow(m_sessionTools, m_sessionReady && m_active && !m_settingsOpen ? SW_SHOW : SW_HIDE);
 }
 
 void RDApplication::command(WPARAM wParam)
 {
 	const auto id = static_cast<RDControlId>(LOWORD(wParam));
 	const WORD notification = HIWORD(wParam);
+	if (id == RelayPresetId && notification == CBN_SELCHANGE)
+	{
+		selectRelay();
+		return;
+	}
 	if (id == PairCodeId || id == RelayAddressId || id == ApiKeyId || id == FingerprintId)
 	{
 		if (notification == EN_CHANGE)
+		{
 			m_feedback.clear();
+			if (id != PairCodeId && m_settingsOpen && !m_loadingRelay)
+			{
+				auto &row = m_relays[m_relayIndex];
+				++row.m_revision;
+				row.m_result = {};
+				InvalidateRect(m_relayPreset, nullptr, TRUE);
+			}
+		}
 		redraw();
 		return;
 	}
@@ -638,6 +1240,7 @@ void RDApplication::command(WPARAM wParam)
 	case ConnectButtonId: primaryAction(); break;
 	case SettingsButtonId: if (!m_connection) openScreen(true); break;
 	case SaveButtonId: saveSettings(); break;
+	case TestRelayButtonId: startRelayCheck(m_relayIndex); break;
 	case AdvancedButtonId:
 		m_advancedOpen = !m_advancedOpen;
 		m_feedback.clear();
@@ -646,6 +1249,7 @@ void RDApplication::command(WPARAM wParam)
 		break;
 	case BackButtonId: openScreen(false); break;
 	case CopyButtonId: copyCode(); break;
+	case SessionToolsButtonId: showSessionTools(); break;
 	default: break;
 	}
 }
@@ -678,16 +1282,17 @@ void RDApplication::drawForm(Gdiplus::Graphics &graphics) const
 	if (m_settingsOpen)
 	{
 		ui::text(graphics, Text(RID_SETTINGS).c_str(), {FORM_X, 16, FORM_WIDTH, 36}, 25, ui::ink, true);
-		ui::text(graphics, Text(RID_RELAY_ADDRESS).c_str(), {FORM_X, 58, FORM_WIDTH, 22}, 14, ui::ink);
+		ui::text(graphics, Text(RID_RELAY_PRESET).c_str(), {FORM_X, PRESET_Y - 24, FORM_WIDTH, 22}, 14, ui::ink);
+		ui::text(graphics, Text(RID_RELAY_ADDRESS).c_str(), {FORM_X, ADDRESS_Y - 27, FORM_WIDTH, 22}, 14, ui::ink);
 		drawField(graphics, ADDRESS_Y, FORM_WIDTH, focus == m_address);
-		ui::text(graphics, Text(RID_KEY).c_str(), {FORM_X, 128, FORM_WIDTH, 22}, 14, ui::ink);
+		ui::text(graphics, Text(RID_KEY).c_str(), {FORM_X, KEY_Y - 27, FORM_WIDTH, 22}, 14, ui::ink);
 		drawField(graphics, KEY_Y, FORM_WIDTH, focus == m_key);
 		if (m_advancedOpen)
 		{
-			ui::text(graphics, Text(RID_TLS_FINGERPRINT).c_str(), {FORM_X, 198, FORM_WIDTH, 22}, 14, ui::ink);
+			ui::text(graphics, Text(RID_TLS_FINGERPRINT).c_str(), {FORM_X, FINGERPRINT_Y - 27, FORM_WIDTH, 22}, 14, ui::ink);
 			drawField(graphics, FINGERPRINT_Y, FORM_WIDTH, focus == m_fingerprint);
 			if (!IS_HOST)
-				ui::text(graphics, Text(RID_TRANSPORT).c_str(), {FORM_X, 266, FORM_WIDTH, 22}, 14, ui::ink);
+				ui::text(graphics, Text(RID_TRANSPORT).c_str(), {FORM_X, TRANSPORT_Y - 27, FORM_WIDTH, 22}, 14, ui::ink);
 		}
 	}
 	else
@@ -702,10 +1307,56 @@ void RDApplication::drawForm(Gdiplus::Graphics &graphics) const
 	if (!m_feedback.empty())
 	{
 		const auto foreground = m_feedbackError ? ui::danger : ui::muted;
-		const float x = IS_HOST && m_active ? FORM_X + 124.0f : static_cast<float>(FORM_X);
-		const float y = m_settingsOpen ? static_cast<float>(screenHeight() - 94) : 176.0f;
+		const float x = IS_HOST && m_active && !m_sessionReady ? FORM_X + 124.0f : static_cast<float>(FORM_X);
+		const float y = m_settingsOpen ? static_cast<float>(screenHeight() - 94)
+			: IS_HOST && m_active && m_sessionReady ? 206.0f : 176.0f;
 		ui::text(graphics, m_feedback.c_str(), {x, y, WINDOW_WIDTH - FORM_X - x, 27}, 13, foreground);
 	}
+}
+
+void RDApplication::drawRelayRow(const DRAWITEMSTRUCT &item) const
+{
+	const bool edit = (item.itemState & ODS_COMBOBOXEDIT) != 0;
+	const bool selected = !edit && (item.itemState & ODS_SELECTED) != 0;
+	const bool focused = (item.itemState & ODS_FOCUS) != 0;
+	const int saved = SaveDC(item.hDC);
+	FillRect(item.hDC, &item.rcItem, GetSysColorBrush(selected ? COLOR_HIGHLIGHT : COLOR_WINDOW));
+	if (item.itemID < m_relays.size())
+	{
+		const auto result = m_relays[item.itemID].m_result;
+		const auto foreground = GetSysColor(selected ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT);
+		const bool ok = result.m_label == RID_RELAY_REACHABLE;
+		const bool waiting = result.m_label == RID_RELAY_UNTESTED || result.m_label == RID_RELAY_TESTING
+			|| result.m_label == RID_RELAY_KEY_REQUIRED;
+		const auto lamp = ok ? Gdiplus::Color(20, 127, 72)
+			: waiting ? Gdiplus::Color(39, 105, 201) : ui::danger;
+		{
+			Gdiplus::Graphics graphics(item.hDC);
+			graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+			ui::dot(graphics, static_cast<float>(item.rcItem.left + pixels(12)),
+				static_cast<float>((item.rcItem.top + item.rcItem.bottom) / 2), static_cast<float>(pixels(4)), lamp);
+		}
+		SelectObject(item.hDC, m_editFont);
+		SetBkMode(item.hDC, TRANSPARENT);
+		SetTextColor(item.hDC, foreground);
+		RECT labelRect = item.rcItem;
+		labelRect.left += pixels(24);
+		labelRect.right -= pixels(138);
+		const auto label = Text(RELAY_LABELS[item.itemID]);
+		const UINT flags = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
+		DrawTextW(item.hDC, label.c_str(), -1, &labelRect, flags);
+		RECT statusRect = item.rcItem;
+		statusRect.left = labelRect.right + pixels(8);
+		statusRect.right -= pixels(12);
+		wchar_t latency[48]{};
+		const auto status = Text(result.m_label);
+		if (ok)
+			swprintf_s(latency, status.c_str(), result.m_latency);
+		DrawTextW(item.hDC, ok ? latency : status.c_str(), -1, &statusRect, flags | DT_RIGHT);
+	}
+	if (focused)
+		DrawFocusRect(item.hDC, &item.rcItem);
+	RestoreDC(item.hDC, saved);
 }
 
 void RDApplication::drawButton(const DRAWITEMSTRUCT &item) const
@@ -726,7 +1377,8 @@ void RDApplication::drawButton(const DRAWITEMSTRUCT &item) const
 		: over ? Gdiplus::Color(247, 249, 252) : ui::white;
 	{
 		Gdiplus::Graphics graphics(item.hDC);
-		graphics.Clear(id == ConnectButtonId || id == CopyButtonId ? ui::paper : ui::footer);
+		graphics.Clear(id == ConnectButtonId || id == CopyButtonId || id == TestRelayButtonId
+			|| id == SessionToolsButtonId ? ui::paper : ui::footer);
 		ConfigureDrawing(graphics, m_scale);
 		const Gdiplus::RectF bounds(0.5f, 0.5f, width - 1, height - 1);
 		const Gdiplus::Color border = primary ? Gdiplus::Color(0, 0, 0, 0) : ui::line;
@@ -797,7 +1449,34 @@ LRESULT CALLBACK RDApplication::WindowProcedure(HWND window, UINT message, WPARA
 	case WM_CREATE: return application->createControls() ? 0 : -1;
 	case WM_PAINT: application->paint(); return 0;
 	case WM_ERASEBKGND: return 1;
-	case WM_DRAWITEM: application->drawButton(*reinterpret_cast<const DRAWITEMSTRUCT *>(lParam)); return TRUE;
+	case WM_MEASUREITEM:
+		if (wParam == RelayPresetId)
+		{
+			reinterpret_cast<MEASUREITEMSTRUCT *>(lParam)->itemHeight = application->pixels(PRESET_HEIGHT);
+			return TRUE;
+		}
+		return DefWindowProcW(window, message, wParam, lParam);
+	case WM_DRAWITEM:
+		if (wParam == RelayPresetId)
+			application->drawRelayRow(*reinterpret_cast<const DRAWITEMSTRUCT *>(lParam));
+		else
+			application->drawButton(*reinterpret_cast<const DRAWITEMSTRUCT *>(lParam));
+		return TRUE;
+	case WM_TIMER:
+		if (wParam == RELAY_CHECK_TIMER)
+			application->pollRelayChecks();
+		else if (wParam == FILE_PROGRESS_TIMER)
+			application->updateFileProgress();
+		return 0;
+	case WM_CLIPBOARDUPDATE: application->updateClipboard(); return 0;
+	case rd::SESSION_TOOLS: application->showSessionTools(); return 0;
+	case rd::SESSION_FILE_ACTION: application->handleFullscreenFile(reinterpret_cast<HWND>(lParam)); return 0;
+	case SESSION_DATA_EVENT:
+	{
+		const std::unique_ptr<RDSessionEvent> event(reinterpret_cast<RDSessionEvent *>(lParam));
+		application->receiveSession(*event);
+		return 0;
+	}
 	case WM_COMMAND: application->command(wParam); return 0;
 	case rd::TRANSPORT_EVENT: application->receiveTransport(lParam); return 0;
 	case rd::SCREEN_EVENT: application->receiveScreen(wParam, lParam); return 0;
@@ -811,10 +1490,15 @@ LRESULT CALLBACK RDApplication::WindowProcedure(HWND window, UINT message, WPARA
 	}
 	case WM_DESTROY:
 	{
+		KillTimer(window, RELAY_CHECK_TIMER);
+		if (application->m_listeningClipboard)
+			RemoveClipboardFormatListener(window);
 		application->stop();
 		MSG queued{};
 		while (PeekMessageW(&queued, window, rd::TRANSPORT_EVENT, rd::TRANSPORT_EVENT, PM_REMOVE))
 			application->receiveTransport(queued.lParam);
+		while (PeekMessageW(&queued, window, SESSION_DATA_EVENT, SESSION_DATA_EVENT, PM_REMOVE))
+			delete reinterpret_cast<RDSessionEvent *>(queued.lParam);
 		if (application->m_editFont)
 			DeleteObject(application->m_editFont);
 		PostQuitMessage(0);
@@ -905,8 +1589,21 @@ int RDApplication::run(HINSTANCE instance, int showCommand)
 
 } // namespace
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR arguments, int showCommand)
 {
+	if (lstrcmpW(arguments, L"--save-relay-preset") == 0)
+	{
+		rd::RDConnectionSettings settings;
+		settings.m_address = rd::ReadEnvironment(L"REMOTE_DESK_RELAY");
+		settings.m_apiKey = rd::ReadEnvironment(L"REMOTE_DESK_API_KEY");
+		settings.m_fingerprint = NormalizeFingerprint(rd::ReadEnvironment(L"REMOTE_DESK_TLS_SHA256"));
+		const auto index = RelayIndex(settings.m_address);
+		if (index == CUSTOM_RELAY || settings.m_apiKey.empty() || settings.m_apiKey.size() > 512
+			|| settings.m_apiKey.find_first_of(L" \t\r\n") != std::wstring::npos
+			|| (!settings.m_fingerprint.empty() && !IsValidFingerprint(settings.m_fingerprint)))
+			return 2;
+		return rd::SaveRelayPreset(rd::RELAY_PRESETS[index], settings) ? 0 : 1;
+	}
 	WSADATA network{};
 	if (WSAStartup(MAKEWORD(2, 2), &network) != 0)
 		return 1;

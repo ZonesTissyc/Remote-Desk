@@ -11,6 +11,7 @@
 
 #include <functional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace rd
@@ -18,6 +19,10 @@ namespace rd
 
 constexpr UINT SCREEN_EVENT = WM_APP + 3;
 constexpr WPARAM SCREEN_CLOSED = 0;
+constexpr UINT SESSION_TOOLS = WM_APP + 8;
+constexpr UINT SESSION_FILE_ACTION = WM_APP + 10;
+constexpr size_t SESSION_MESSAGE_LIMIT = CONST_MAX_CHANNEL_MESSAGE_SIZE / sizeof(wchar_t) - 1;
+using RDSessionMessage = std::function<void(std::wstring_view)>;
 
 class RDScreenHost
 {
@@ -26,6 +31,8 @@ public:
 	~RDScreenHost();
 	HRESULT start(HWND parent, std::wstring &invitation, std::wstring &listenAddress, unsigned short &port);
 	void stop();
+	void setSessionReceiver(RDSessionMessage receiver);
+	bool sendSessionMessage(std::wstring_view message) const;
 
 private:
 	RDScreenHost(const RDScreenHost &) = delete;
@@ -39,6 +46,9 @@ private:
 	bool m_started = false;
 	HWND m_parent = nullptr;
 	std::vector<ATL::CComPtr<IRDPSRAPIAttendee>> m_attendees;
+	ATL::CComPtr<IRDPSRAPIVirtualChannel> m_channel;
+	RDSessionMessage m_receiveSession;
+	long m_channelAttendee = CONST_ATTENDEE_ID_DEFAULT;
 };
 
 class RDScreenViewer
@@ -51,6 +61,11 @@ public:
 	void setConnectionInfo(const std::wstring &connectionInfo);
 	void setFullscreenStatus(const std::wstring &protocol, std::function<unsigned long()> readLatency);
 	bool handleShortcut(const MSG &message);
+	void setSessionReceiver(RDSessionMessage receiver);
+	bool sendSessionMessage(std::wstring_view message) const;
+	void showSessionTools(bool visible);
+	void setFileTransferActive(bool active);
+	HWND window() const;
 	void close();
 
 private:
@@ -61,15 +76,18 @@ private:
 	bool createFullscreenBanner(HINSTANCE instance);
 	void layout();
 	void toggleFullscreen();
+	int fullscreenBannerWidth(int clientWidth) const;
 	void layoutFullscreenBanner(int clientWidth);
 	void updateFullscreenBanner();
 
 	HWND m_frame = nullptr;
 	HWND m_info = nullptr;
 	HWND m_fullscreenButton = nullptr;
+	HWND m_sessionTools = nullptr;
 	HWND m_fullscreenBanner = nullptr;
 	HWND m_fullscreenStatus = nullptr;
 	HWND m_exitFullscreenButton = nullptr;
+	HWND m_fullscreenFileButton = nullptr;
 	HWND m_control = nullptr;
 	HWND m_parent = nullptr;
 	int m_infoHeight = 30;
@@ -89,7 +107,11 @@ private:
 	bool m_wasTopmost = false;
 	bool m_fullscreen = false;
 	bool m_fullscreenHotkey = false;
+	bool m_sessionToolsAvailable = false;
+	bool m_fileTransferActive = false;
 	ATL::CComPtr<IRDPSRAPIViewer> m_viewer;
+	ATL::CComPtr<IRDPSRAPIVirtualChannel> m_channel;
+	RDSessionMessage m_receiveSession;
 	ATL::CComPtr<IConnectionPoint> m_events;
 	DWORD m_cookie = 0;
 };

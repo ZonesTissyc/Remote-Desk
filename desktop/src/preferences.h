@@ -8,11 +8,28 @@
 
 #include "connection.h"
 
+#include <array>
+
 namespace rd
 {
 
+struct RDRelayPreset
+{
+	const wchar_t *m_id;
+	const wchar_t *m_address;
+};
+
+inline constexpr std::array<RDRelayPreset, 2> RELAY_PRESETS{{
+	{L"Pve", L"192.168.31.150:18443"},
+	{L"Wuhan", L"8.148.72.117:18000"}
+}};
+
 RDConnectionSettings LoadPreferences(bool host);
 bool SavePreferences(bool host, const RDConnectionSettings &settings);
+RDConnectionSettings LoadCustomRelay(bool host);
+bool SaveCustomRelay(bool host, const RDConnectionSettings &settings);
+RDConnectionSettings LoadRelayPreset(const RDRelayPreset &preset);
+bool SaveRelayPreset(const RDRelayPreset &preset, const RDConnectionSettings &settings);
 
 } // namespace rd
 

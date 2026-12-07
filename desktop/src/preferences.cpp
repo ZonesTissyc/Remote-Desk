@@ -54,16 +54,13 @@ std::wstring LoadProtectedKey(const wchar_t *path)
 	return result;
 }
 
-} // namespace
-
-RDConnectionSettings LoadPreferences(bool host)
+RDConnectionSettings LoadSettings(const wchar_t *path, bool transportEnabled)
 {
 	RDConnectionSettings settings;
-	const auto *path = PreferencesPath(host);
 	settings.m_address = LoadText(path, L"RelayAddress");
 	settings.m_fingerprint = LoadText(path, L"TlsSha256");
 	settings.m_apiKey = LoadProtectedKey(path);
-	if (!host)
+	if (transportEnabled)
 	{
 		const auto transport = LoadText(path, L"Transport");
 		if (transport == L"tcp")
@@ -71,26 +68,13 @@ RDConnectionSettings LoadPreferences(bool host)
 		else if (transport == L"kcp")
 			settings.m_transport = RDTransportPreference::Kcp;
 	}
-	const auto overrideAddress = ReadEnvironment(L"REMOTE_DESK_RELAY");
-	if (!overrideAddress.empty())
-	{
-		if (overrideAddress != settings.m_address)
-			settings.m_fingerprint.clear();
-		settings.m_address = overrideAddress;
-	}
-	const auto overrideKey = ReadEnvironment(L"REMOTE_DESK_API_KEY");
-	if (!overrideKey.empty())
-		settings.m_apiKey = overrideKey;
-	const auto overrideFingerprint = ReadEnvironment(L"REMOTE_DESK_TLS_SHA256");
-	if (!overrideFingerprint.empty())
-		settings.m_fingerprint = overrideFingerprint;
 	return settings;
 }
 
-bool SavePreferences(bool host, const RDConnectionSettings &settings)
+bool SaveSettings(const wchar_t *path, const RDConnectionSettings &settings, bool transportEnabled)
 {
 	HKEY key = nullptr;
-	if (RegCreateKeyExW(HKEY_CURRENT_USER, PreferencesPath(host), 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr)
+	if (RegCreateKeyExW(HKEY_CURRENT_USER, path, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr)
 		!= ERROR_SUCCESS)
 		return false;
 	// Clear the pin first so a partially saved address cannot inherit another server's pin.
@@ -117,7 +101,7 @@ bool SavePreferences(bool host, const RDConnectionSettings &settings)
 		}
 	}
 	saved = saved && SaveText(key, L"TlsSha256", settings.m_fingerprint);
-	if (!host)
+	if (transportEnabled)
 	{
 		const wchar_t *transport = L"auto";
 		if (settings.m_transport == RDTransportPreference::Tcp)
@@ -128,6 +112,70 @@ bool SavePreferences(bool host, const RDConnectionSettings &settings)
 	}
 	RegCloseKey(key);
 	return saved;
+}
+
+} // namespace
+
+RDConnectionSettings LoadPreferences(bool host)
+{
+	auto settings = LoadSettings(PreferencesPath(host), !host);
+	for (const auto &preset : RELAY_PRESETS)
+	{
+		if (settings.m_address != preset.m_address)
+			continue;
+		auto shared = LoadRelayPreset(preset);
+		if (!shared.m_apiKey.empty())
+		{
+			settings.m_apiKey = std::move(shared.m_apiKey);
+			settings.m_fingerprint = std::move(shared.m_fingerprint);
+		}
+		break;
+	}
+	const auto overrideAddress = ReadEnvironment(L"REMOTE_DESK_RELAY");
+	if (!overrideAddress.empty())
+	{
+		if (overrideAddress != settings.m_address)
+			settings.m_fingerprint.clear();
+		settings.m_address = overrideAddress;
+	}
+	const auto overrideKey = ReadEnvironment(L"REMOTE_DESK_API_KEY");
+	if (!overrideKey.empty())
+		settings.m_apiKey = overrideKey;
+	const auto overrideFingerprint = ReadEnvironment(L"REMOTE_DESK_TLS_SHA256");
+	if (!overrideFingerprint.empty())
+		settings.m_fingerprint = overrideFingerprint;
+	return settings;
+}
+
+bool SavePreferences(bool host, const RDConnectionSettings &settings)
+{
+	return SaveSettings(PreferencesPath(host), settings, !host);
+}
+
+RDConnectionSettings LoadCustomRelay(bool host)
+{
+	const auto path = std::wstring(PreferencesPath(host)) + L"\\CustomRelay";
+	return LoadSettings(path.c_str(), !host);
+}
+
+bool SaveCustomRelay(bool host, const RDConnectionSettings &settings)
+{
+	const auto path = std::wstring(PreferencesPath(host)) + L"\\CustomRelay";
+	return SaveSettings(path.c_str(), settings, !host);
+}
+
+RDConnectionSettings LoadRelayPreset(const RDRelayPreset &preset)
+{
+	const auto path = std::wstring(L"Software\\RemoteDesk\\RelayPresets\\") + preset.m_id;
+	auto settings = LoadSettings(path.c_str(), false);
+	settings.m_address = preset.m_address;
+	return settings;
+}
+
+bool SaveRelayPreset(const RDRelayPreset &preset, const RDConnectionSettings &settings)
+{
+	const auto path = std::wstring(L"Software\\RemoteDesk\\RelayPresets\\") + preset.m_id;
+	return SaveSettings(path.c_str(), settings, false);
 }
 
 } // namespace rd

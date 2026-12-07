@@ -69,6 +69,7 @@ type share struct {
 	kcp        bool
 	writeMu    sync.Mutex
 	tunnels    map[string]*tunnel
+	files      map[string]*fileStream
 }
 
 type tunnel struct {
@@ -147,6 +148,8 @@ func (r *relay) handle(peer *endpoint) {
 		r.join(peer, fields[2], fields[3], false, true)
 	case fields[1] == "ATTACH" && len(fields) == 3:
 		transferred = r.attach(peer, fields[2])
+	case !peer.kcp && fields[1] == "FILE" && len(fields) == 6:
+		transferred = r.attachFile(peer, fields[2], fields[3], fields[4], fields[5])
 	default:
 		peer.write("ERR protocol")
 	}
@@ -403,7 +406,12 @@ func (r *relay) finishTunnel(t *tunnel) {
 	delete(r.offers, t.token)
 	delete(t.share.tunnels, t.id)
 	host, reason := t.host, t.reason
+	var filePeers []*endpoint
+	if !t.share.hasViewer() {
+		filePeers = t.share.detachFiles()
+	}
 	r.mu.Unlock()
+	closePeers(filePeers)
 	if host == nil {
 		return
 	}
@@ -423,6 +431,7 @@ func (r *relay) detachShareLocked(s *share, reason string) []*endpoint {
 	}
 	delete(r.shares, s.index)
 	peers := []*endpoint{s.control}
+	peers = append(peers, s.detachFiles()...)
 	for _, t := range s.tunnels {
 		delete(r.offers, t.token)
 		t.reason = reason

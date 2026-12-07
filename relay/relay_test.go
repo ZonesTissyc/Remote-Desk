@@ -146,6 +146,75 @@ func TestTwoViewersAndRevocation(t *testing.T) {
 	}
 }
 
+func TestIndependentFileStream(t *testing.T) {
+	db, err := openStore(filepath.Join(t.TempDir(), "files.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.db.Close() })
+	key, token, err := db.newKey("File test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, outsiderKey, err := db.newKey("Other group")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gateway := newRelay(db)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	go gateway.serve(listener)
+	address := listener.Addr().String()
+	control := dialTestPeer(t, address)
+	control.send("RD1 REGISTER " + token + " aG9zdA aW52aXRl\n")
+	code := control.line("OK ")
+	ticket := strings.Repeat("a", 48)
+	fileCommand := func(key, role string) string {
+		return fmt.Sprintf("RD1 FILE %s %s %s %s\n", key, code, ticket, role)
+	}
+	early := dialTestPeer(t, address)
+	early.send(fileCommand(token, "SEND"))
+	early.line("ERR code")
+
+	viewer := dialTestPeer(t, address)
+	viewer.send("RD1 JOIN " + token + " " + code + "\n")
+	host := dialTestPeer(t, address)
+	host.send("RD1 ATTACH " + control.line("OFFER ") + "\n")
+	host.line("OK")
+	viewer.line("OK ")
+
+	outsider := dialTestPeer(t, address)
+	outsider.send(fileCommand(outsiderKey, "RECV"))
+	outsider.line("ERR code")
+	receiver := dialTestPeer(t, address)
+	receiver.send(fileCommand(token, "RECV"))
+	sender := dialTestPeer(t, address)
+	sender.send(fileCommand(token, "SEND"))
+	sender.line("OK")
+	receiver.line("OK")
+	replay := dialTestPeer(t, address)
+	replay.send(fileCommand(token, "RECV"))
+	replay.line("ERR role")
+	receiver.send("OFFSET 5\n")
+	sender.line("OFFSET 5")
+	sender.send("\x00\xff remainder")
+	receiver.data("\x00\xff remainder")
+	viewer.send("keyboard")
+	host.data("keyboard")
+
+	if err := gateway.revoke(key.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, side := range []testPeer{sender, receiver} {
+		if _, err := side.reader.ReadByte(); err != io.EOF {
+			t.Fatalf("file stream stayed open after key revocation: %v", err)
+		}
+	}
+}
+
 func TestTransportSwitch(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "transport.sqlite")
 	db, err := openStore(path)

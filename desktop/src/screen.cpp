@@ -25,10 +25,73 @@ constexpr wchar_t VIEWER_CLASS[] = L"RemoteDesk.Viewer";
 constexpr wchar_t FULLSCREEN_BANNER_CLASS[] = L"RemoteDesk.FullscreenBanner";
 constexpr int FULLSCREEN_BUTTON = 301;
 constexpr int EXIT_FULLSCREEN_BUTTON = 302;
+constexpr int SESSION_TOOLS_BUTTON = 303;
+constexpr int FULLSCREEN_FILE_BUTTON = 304;
 constexpr int FULLSCREEN_HOTKEY = 1;
 constexpr UINT_PTR FULLSCREEN_TIMER = 1;
 constexpr UINT REMOTE_SIZE_CHANGED = WM_APP + 1;
 constexpr int BANNER_ANIMATION_MS = 160;
+constexpr wchar_t SESSION_CHANNEL[] = L"RDTools";
+
+template<class T>
+void CreateSessionChannel(T *session, ATL::CComPtr<IRDPSRAPIVirtualChannel> &channel)
+{
+	ATL::CComPtr<IRDPSRAPIVirtualChannelManager> channels;
+	if (SUCCEEDED(session->get_VirtualChannelManager(&channels)) && channels)
+		channels->CreateVirtualChannel(ATL::CComBSTR(SESSION_CHANNEL), CHANNEL_PRIORITY_MED, CHANNEL_FLAGS_LEGACY, &channel);
+}
+
+bool SendSessionData(IRDPSRAPIVirtualChannel *channel, long attendee, std::wstring_view message)
+{
+	if (!channel || message.empty() || message.size() > SESSION_MESSAGE_LIMIT)
+		return false;
+	const ATL::CComBSTR data(static_cast<int>(message.size()), message.data());
+	return SUCCEEDED(channel->SendData(data, attendee, CHANNEL_FLAGS_LEGACY));
+}
+
+void ReadSessionData(const DISPPARAMS &args, long attendee, const RDSessionMessage &receive)
+{
+	if (!receive || args.cArgs != 3 || args.rgvarg[0].vt != VT_BSTR || args.rgvarg[1].vt != VT_I4
+		|| args.rgvarg[1].lVal != attendee)
+		return;
+	const auto &object = args.rgvarg[2];
+	IUnknown *source = object.vt == VT_DISPATCH ? object.pdispVal : object.vt == VT_UNKNOWN ? object.punkVal : nullptr;
+	ATL::CComPtr<IRDPSRAPIVirtualChannel> channel;
+	ATL::CComBSTR name;
+	if (!source || FAILED(source->QueryInterface(IID_PPV_ARGS(&channel))) || FAILED(channel->get_Name(&name))
+		|| !name || std::wstring_view(name, name.Length()) != SESSION_CHANNEL)
+		return;
+	const auto data = args.rgvarg[0].bstrVal;
+	const auto length = SysStringLen(data);
+	if (length > 0 && length <= SESSION_MESSAGE_LIMIT)
+		receive(std::wstring_view(data, length));
+}
+
+// The Remote Desktop ActiveX type library exposes this interface outside rdpencomapi.h.
+MIDL_INTERFACE("302D8188-0052-4807-806A-362B628F9AC5")
+IMsRdpExtendedSettings : public IUnknown
+{
+	virtual HRESULT STDMETHODCALLTYPE put_Property(BSTR name, VARIANT *value) = 0;
+	virtual HRESULT STDMETHODCALLTYPE get_Property(BSTR name, VARIANT *value) = 0;
+};
+
+BOOL CALLBACK EnableViewerUpscaling(HWND window, LPARAM)
+{
+	wchar_t className[32]{};
+	GetClassNameW(window, className, ARRAYSIZE(className));
+	if (lstrcmpW(className, L"AtlAxWin80") != 0)
+		return TRUE;
+
+	// Windows Desktop Sharing hosts the Remote Desktop client in a nested ATL window.
+	ATL::CComPtr<IUnknown> control;
+	ATL::CComPtr<IMsRdpExtendedSettings> settings;
+	if (FAILED(ATL::AtlAxGetControl(window, &control)) || !control
+		|| FAILED(control->QueryInterface(IID_PPV_ARGS(&settings))))
+		return TRUE;
+
+	ATL::CComVariant enabled(true);
+	return FAILED(settings->put_Property(ATL::CComBSTR(L"EnableZoom"), &enabled));
+}
 
 void SetButtonLabel(HWND button, HINSTANCE instance, UINT resource)
 {
@@ -180,8 +243,11 @@ HRESULT RDScreenHost::start(HWND parent, std::wstring &invitation, std::wstring 
 	}
 	if (SUCCEEDED(result))
 	{
+		CreateSessionChannel(m_session.p, m_channel);
 		result = m_session->Open();
 		m_started = SUCCEEDED(result);
+		if (m_started && !m_channel)
+			CreateSessionChannel(m_session.p, m_channel);
 	}
 	ATL::CComPtr<IRDPSRAPIInvitationManager> invitations;
 	if (SUCCEEDED(result))
@@ -210,6 +276,8 @@ void RDScreenHost::stop()
 	m_cookie = 0;
 	m_events.Release();
 	m_attendees.clear();
+	m_channelAttendee = CONST_ATTENDEE_ID_DEFAULT;
+	m_channel.Release();
 	if (m_started)
 		m_session->Close();
 	m_started = false;
@@ -218,6 +286,12 @@ void RDScreenHost::stop()
 
 void RDScreenHost::onEvent(DISPID eventId, const DISPPARAMS &parameters)
 {
+	if (eventId == DISPID_RDPSRAPI_EVENT_ON_VIRTUAL_CHANNEL_DATARECEIVED)
+	{
+		if (m_channelAttendee != CONST_ATTENDEE_ID_DEFAULT)
+			ReadSessionData(parameters, m_channelAttendee, m_receiveSession);
+		return;
+	}
 	IUnknown *object = EventObject(parameters);
 	if (!object)
 		return;
@@ -249,10 +323,38 @@ void RDScreenHost::onEvent(DISPID eventId, const DISPPARAMS &parameters)
 
 void RDScreenHost::grantControl()
 {
+	const auto previous = m_channelAttendee;
+	m_channelAttendee = CONST_ATTENDEE_ID_DEFAULT;
 	for (size_t index = 0; index < m_attendees.size(); ++index)
-		m_attendees[index]->put_ControlLevel(index == 0 ? CTRL_LEVEL_INTERACTIVE : CTRL_LEVEL_VIEW);
+	{
+		const auto &attendee = m_attendees[index];
+		const auto result = attendee->put_ControlLevel(index == 0 ? CTRL_LEVEL_INTERACTIVE : CTRL_LEVEL_VIEW);
+		long id = 0;
+		if (!m_channel || FAILED(attendee->get_Id(&id)))
+			continue;
+		const bool controller = index == 0 && SUCCEEDED(result);
+		if (SUCCEEDED(m_channel->SetAccess(id, controller ? CHANNEL_ACCESS_ENUM_SENDRECEIVE : CHANNEL_ACCESS_ENUM_NONE))
+			&& controller)
+			m_channelAttendee = id;
+	}
+	if (m_channelAttendee != previous && m_receiveSession)
+	{
+		m_receiveSession({});
+		if (m_channelAttendee != CONST_ATTENDEE_ID_DEFAULT)
+			sendSessionMessage(L"AVAILABLE");
+	}
 	PostMessageW(m_parent, SCREEN_EVENT, DISPID_RDPSRAPI_EVENT_ON_ATTENDEE_CONNECTED,
 		static_cast<LPARAM>(m_attendees.size()));
+}
+
+void RDScreenHost::setSessionReceiver(RDSessionMessage receiver)
+{
+	m_receiveSession = std::move(receiver);
+}
+
+bool RDScreenHost::sendSessionMessage(std::wstring_view message) const
+{
+	return m_channelAttendee != CONST_ATTENDEE_ID_DEFAULT && SendSessionData(m_channel, m_channelAttendee, message);
 }
 
 RDScreenViewer::~RDScreenViewer()
@@ -307,6 +409,13 @@ HRESULT RDScreenViewer::open(HWND parent, HINSTANCE instance, const std::wstring
 	HRESULT result = m_control ? S_OK : HRESULT_FROM_WIN32(GetLastError());
 	if (SUCCEEDED(result))
 	{
+		m_sessionTools = CreateWindowExW(0, L"BUTTON", nullptr, WS_CHILD | WS_TABSTOP,
+			0, 0, 0, 0, m_frame, reinterpret_cast<HMENU>(static_cast<INT_PTR>(SESSION_TOOLS_BUTTON)), instance, nullptr);
+		if (m_sessionTools)
+		{
+			SetButtonLabel(m_sessionTools, instance, RID_SESSION_TOOLS);
+			SendMessageW(m_sessionTools, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), FALSE);
+		}
 		m_fullscreenButton = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
 			0, 0, 0, 0, m_frame, reinterpret_cast<HMENU>(static_cast<INT_PTR>(FULLSCREEN_BUTTON)), instance, nullptr);
 		if (m_fullscreenButton)
@@ -330,6 +439,13 @@ HRESULT RDScreenViewer::open(HWND parent, HINSTANCE instance, const std::wstring
 	if (SUCCEEDED(result))
 	{
 		result = Subscribe(m_viewer, [this](DISPID id, const DISPPARAMS &parameters) {
+			if (id == DISPID_RDPSRAPI_EVENT_ON_VIRTUAL_CHANNEL_DATARECEIVED)
+			{
+				ReadSessionData(parameters, CONST_ATTENDEE_ID_HOST, m_receiveSession);
+				return;
+			}
+			if (id == DISPID_RDPSRAPI_EVENT_ON_VIEWER_CONNECTED)
+				sendSessionMessage(L"HELLO");
 			if (id == DISPID_RDPSRAPI_EVENT_ON_SHARED_DESKTOP_SETTINGS_CHANGED)
 			{
 				// IDispatch supplies the arguments in reverse order: color depth, height, width.
@@ -347,8 +463,12 @@ HRESULT RDScreenViewer::open(HWND parent, HINSTANCE instance, const std::wstring
 	}
 	if (SUCCEEDED(result))
 	{
+		EnumChildWindows(m_control, EnableViewerUpscaling, 0);
+		CreateSessionChannel(m_viewer.p, m_channel);
 		m_viewer->put_SmartSizing(VARIANT_TRUE);
 		result = m_viewer->Connect(ATL::CComBSTR(invitation.c_str()), ATL::CComBSTR(L"RemoteDesk"), ATL::CComBSTR(L""));
+		if (SUCCEEDED(result) && !m_channel)
+			CreateSessionChannel(m_viewer.p, m_channel);
 	}
 	if (FAILED(result))
 	{
@@ -363,6 +483,44 @@ HRESULT RDScreenViewer::open(HWND parent, HINSTANCE instance, const std::wstring
 void RDScreenViewer::setConnectionInfo(const std::wstring &connectionInfo)
 {
 	SetWindowTextW(m_info, connectionInfo.c_str());
+}
+
+void RDScreenViewer::setSessionReceiver(RDSessionMessage receiver)
+{
+	m_receiveSession = std::move(receiver);
+}
+
+bool RDScreenViewer::sendSessionMessage(std::wstring_view message) const
+{
+	return SendSessionData(m_channel, CONST_ATTENDEE_ID_HOST, message);
+}
+
+void RDScreenViewer::showSessionTools(bool visible)
+{
+	m_sessionToolsAvailable = visible;
+	if (m_sessionTools)
+		ShowWindow(m_sessionTools, visible && !m_fullscreen ? SW_SHOWNA : SW_HIDE);
+	if (m_fullscreenFileButton)
+		ShowWindow(m_fullscreenFileButton, visible ? SW_SHOWNA : SW_HIDE);
+	if (m_frame)
+		layout();
+}
+
+void RDScreenViewer::setFileTransferActive(bool active)
+{
+	if (m_fileTransferActive == active)
+		return;
+	m_fileTransferActive = active;
+	if (m_fullscreenFileButton)
+	{
+		const auto instance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(m_frame, GWLP_HINSTANCE));
+		SetButtonLabel(m_fullscreenFileButton, instance, active ? RID_FILE_PAUSE : RID_FILE_SEND);
+	}
+}
+
+HWND RDScreenViewer::window() const
+{
+	return m_frame;
 }
 
 void RDScreenViewer::setFullscreenStatus(const std::wstring &protocol, std::function<unsigned long()> readLatency)
@@ -392,18 +550,24 @@ bool RDScreenViewer::createFullscreenBanner(HINSTANCE instance)
 	m_exitFullscreenButton = CreateWindowExW(0, L"BUTTON", nullptr, WS_CHILD | WS_VISIBLE | WS_TABSTOP,
 		0, 0, 0, 0, m_fullscreenBanner, reinterpret_cast<HMENU>(static_cast<INT_PTR>(EXIT_FULLSCREEN_BUTTON)),
 		instance, nullptr);
-	if (!m_fullscreenStatus || !m_exitFullscreenButton)
+	m_fullscreenFileButton = CreateWindowExW(0, L"BUTTON", nullptr, WS_CHILD | WS_TABSTOP,
+		0, 0, 0, 0, m_fullscreenBanner, reinterpret_cast<HMENU>(static_cast<INT_PTR>(FULLSCREEN_FILE_BUTTON)),
+		instance, nullptr);
+	if (!m_fullscreenStatus || !m_exitFullscreenButton || !m_fullscreenFileButton)
 		return false;
 	const auto font = reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT));
 	SendMessageW(m_fullscreenStatus, WM_SETFONT, font, FALSE);
 	SendMessageW(m_exitFullscreenButton, WM_SETFONT, font, FALSE);
+	SendMessageW(m_fullscreenFileButton, WM_SETFONT, font, FALSE);
 	SetButtonLabel(m_exitFullscreenButton, instance, RID_VIEWER_EXIT_FULLSCREEN);
+	SetButtonLabel(m_fullscreenFileButton, instance, RID_FILE_SEND);
 	return true;
 }
 
 LRESULT CALLBACK RDScreenViewer::BannerProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
 {
-	if (message == WM_COMMAND && LOWORD(wParam) == EXIT_FULLSCREEN_BUTTON && HIWORD(wParam) == BN_CLICKED)
+	if (message == WM_COMMAND && HIWORD(wParam) == BN_CLICKED
+		&& (LOWORD(wParam) == EXIT_FULLSCREEN_BUTTON || LOWORD(wParam) == FULLSCREEN_FILE_BUTTON))
 		return SendMessageW(GetWindow(window, GW_OWNER), message, wParam, lParam);
 	if (message == WM_MOUSEACTIVATE)
 		return MA_NOACTIVATE;
@@ -436,6 +600,8 @@ void RDScreenViewer::toggleFullscreen()
 			SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
 		ShowWindow(m_info, SW_SHOWNA);
 		ShowWindow(m_fullscreenButton, SW_SHOWNA);
+		if (m_sessionTools && m_sessionToolsAvailable)
+			ShowWindow(m_sessionTools, SW_SHOWNA);
 	}
 	else
 	{
@@ -450,6 +616,8 @@ void RDScreenViewer::toggleFullscreen()
 			ShowWindow(m_frame, SW_RESTORE);
 		ShowWindow(m_info, SW_HIDE);
 		ShowWindow(m_fullscreenButton, SW_HIDE);
+		if (m_sessionTools)
+			ShowWindow(m_sessionTools, SW_HIDE);
 		const auto style = GetWindowLongPtrW(m_frame, GWL_STYLE);
 		SetWindowLongPtrW(m_frame, GWL_STYLE, (style & ~WS_OVERLAPPEDWINDOW) | WS_POPUP);
 		const auto &bounds = monitor.rcMonitor;
@@ -463,11 +631,19 @@ void RDScreenViewer::toggleFullscreen()
 	SetFocus(m_control);
 }
 
+int RDScreenViewer::fullscreenBannerWidth(int clientWidth) const
+{
+	return std::min(clientWidth, m_bannerWidth + (m_sessionToolsAvailable ? m_buttonWidth + m_infoInset : 0));
+}
+
 void RDScreenViewer::layoutFullscreenBanner(int clientWidth)
 {
-	const int width = std::min(clientWidth, m_bannerWidth);
-	const int buttonWidth = std::min(m_buttonWidth, width / 2);
-	const int buttonLeft = std::max(0, width - buttonWidth - m_infoInset);
+	const int width = fullscreenBannerWidth(clientWidth);
+	const int buttonCount = m_sessionToolsAvailable ? 2 : 1;
+	const int buttonWidth = std::min(m_buttonWidth, std::max(0, width / (buttonCount + 1) - m_infoInset));
+	const int exitLeft = std::max(0, width - buttonWidth - m_infoInset);
+	const int fileLeft = std::max(0, exitLeft - buttonWidth - m_infoInset);
+	const int buttonsLeft = m_sessionToolsAvailable ? fileLeft : exitLeft;
 	const int buttonInset = (m_bannerHeight - m_infoHeight) / 2;
 	const double remaining = 1.0 - static_cast<double>(m_bannerProgress) / BANNER_ANIMATION_MS;
 	const int top = -static_cast<int>(m_bannerHeight * remaining * remaining * remaining + 0.5);
@@ -478,29 +654,31 @@ void RDScreenViewer::layoutFullscreenBanner(int clientWidth)
 	if (!SetWindowRgn(m_fullscreenBanner, visible, TRUE) && visible)
 		DeleteObject(visible);
 	SetWindowPos(m_fullscreenBanner, HWND_TOPMOST, origin.x, origin.y, width, m_bannerHeight, SWP_NOACTIVATE);
-	MoveWindow(m_fullscreenStatus, m_infoInset, 0, std::max(0, buttonLeft - 2 * m_infoInset), m_bannerHeight, TRUE);
-	MoveWindow(m_exitFullscreenButton, buttonLeft, buttonInset, buttonWidth, m_infoHeight, TRUE);
+	MoveWindow(m_fullscreenStatus, m_infoInset, 0, std::max(0, buttonsLeft - 2 * m_infoInset), m_bannerHeight, TRUE);
+	MoveWindow(m_exitFullscreenButton, exitLeft, buttonInset, buttonWidth, m_infoHeight, TRUE);
+	MoveWindow(m_fullscreenFileButton, fileLeft, buttonInset, buttonWidth, m_infoHeight, TRUE);
 }
 
 void RDScreenViewer::updateFullscreenBanner()
 {
 	RECT area{};
 	GetClientRect(m_frame, &area);
-	const int width = std::min(static_cast<int>(area.right), m_bannerWidth);
+	const int width = fullscreenBannerWidth(area.right);
 	const int left = (area.right - width) / 2;
 	const HWND foreground = GetForegroundWindow();
 	const bool viewerActive = foreground == m_frame || foreground == m_fullscreenBanner;
 	// The native button can activate its popup and capture the mouse until the click completes.
-	const bool pressingExit = GetCapture() == m_exitFullscreenButton;
+	const auto capture = GetCapture();
+	const bool pressingButton = capture == m_exitFullscreenButton || capture == m_fullscreenFileButton;
 	POINT cursor{};
 	const bool cursorInBanner = GetCursorPos(&cursor) && ScreenToClient(m_frame, &cursor)
 		&& cursor.x >= left && cursor.x < left + width && cursor.y >= 0
 		&& cursor.y < (m_bannerProgress > 0 ? m_bannerHeight : m_edgeHeight);
-	const bool reveal = pressingExit || (viewerActive && cursorInBanner);
+	const bool reveal = pressingButton || (viewerActive && cursorInBanner);
 	const auto now = GetTickCount64();
 	const int elapsed = static_cast<int>(std::min<ULONGLONG>(now - m_bannerTick, BANNER_ANIMATION_MS));
 	m_bannerTick = now;
-	const int progress = viewerActive || pressingExit
+	const int progress = viewerActive || pressingButton
 		? std::clamp(m_bannerProgress + (reveal ? elapsed : -elapsed), 0, BANNER_ANIMATION_MS) : 0;
 	if (reveal && (m_bannerProgress == 0 || now >= m_nextLatencyRead))
 	{
@@ -529,8 +707,10 @@ void RDScreenViewer::layout()
 	GetClientRect(m_frame, &area);
 	const int width = static_cast<int>(area.right);
 	const int height = static_cast<int>(area.bottom);
+	const int buttons = m_sessionTools && IsWindowVisible(m_sessionTools) ? 2 : 1;
 	if (m_info)
-		MoveWindow(m_info, m_infoInset, 0, std::max(0, width - 3 * m_infoInset - m_buttonWidth), m_infoHeight, TRUE);
+		MoveWindow(m_info, m_infoInset, 0, std::max(0, width - (buttons + 2) * m_infoInset - buttons * m_buttonWidth),
+			m_infoHeight, TRUE);
 	if (m_control)
 	{
 		const int top = m_fullscreen ? 0 : m_infoHeight;
@@ -551,6 +731,9 @@ void RDScreenViewer::layout()
 	{
 		const int left = width - m_buttonWidth - m_infoInset;
 		SetWindowPos(m_fullscreenButton, HWND_TOP, std::max(0, left), 2, m_buttonWidth, m_infoHeight - 4, SWP_NOACTIVATE);
+		if (m_sessionTools)
+			SetWindowPos(m_sessionTools, HWND_TOP, std::max(0, left - m_buttonWidth - m_infoInset), 2,
+				m_buttonWidth, m_infoHeight - 4, SWP_NOACTIVATE);
 	}
 	if (m_fullscreen && m_fullscreenBanner)
 		layoutFullscreenBanner(width);
@@ -565,6 +748,7 @@ void RDScreenViewer::close()
 	m_events.Release();
 	if (m_viewer)
 		m_viewer->Disconnect();
+	m_channel.Release();
 	m_viewer.Release();
 	if (m_fullscreenBanner)
 		DestroyWindow(m_fullscreenBanner);
@@ -573,9 +757,13 @@ void RDScreenViewer::close()
 	m_frame = nullptr;
 	m_info = nullptr;
 	m_fullscreenButton = nullptr;
+	m_sessionTools = nullptr;
 	m_fullscreenBanner = nullptr;
 	m_fullscreenStatus = nullptr;
 	m_exitFullscreenButton = nullptr;
+	m_fullscreenFileButton = nullptr;
+	m_sessionToolsAvailable = false;
+	m_fileTransferActive = false;
 	m_control = nullptr;
 	m_remoteSize = {};
 }
@@ -600,6 +788,19 @@ LRESULT CALLBACK RDScreenViewer::WindowProcedure(HWND window, UINT message, WPAR
 			UnregisterHotKey(window, FULLSCREEN_HOTKEY);
 			viewer->m_fullscreenHotkey = false;
 		}
+	}
+	if (viewer && message == WM_COMMAND && LOWORD(wParam) == SESSION_TOOLS_BUTTON && HIWORD(wParam) == BN_CLICKED
+		&& reinterpret_cast<HWND>(lParam) == viewer->m_sessionTools && viewer->m_sessionToolsAvailable)
+	{
+		PostMessageW(viewer->m_parent, SESSION_TOOLS, 0, 0);
+		return 0;
+	}
+	if (viewer && message == WM_COMMAND && LOWORD(wParam) == FULLSCREEN_FILE_BUTTON && HIWORD(wParam) == BN_CLICKED
+		&& reinterpret_cast<HWND>(lParam) == viewer->m_fullscreenFileButton && viewer->m_fullscreen
+		&& viewer->m_sessionToolsAvailable && IsWindowVisible(viewer->m_fullscreenFileButton))
+	{
+		PostMessageW(viewer->m_parent, SESSION_FILE_ACTION, 0, reinterpret_cast<LPARAM>(window));
+		return 0;
 	}
 	if (viewer && ((message == WM_HOTKEY && wParam == FULLSCREEN_HOTKEY && GetForegroundWindow() == window)
 		|| (message == WM_COMMAND && HIWORD(wParam) == BN_CLICKED

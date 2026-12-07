@@ -58,7 +58,7 @@ bool SplitAddress(const std::wstring &address, std::wstring &host, unsigned shor
 	return !host.empty();
 }
 
-bool ConnectWithTimeout(SOCKET socket, const ADDRINFOW &address)
+bool ConnectWithTimeout(SOCKET socket, const ADDRINFOW &address, DWORD milliseconds)
 {
 	u_long nonblocking = 1;
 	if (ioctlsocket(socket, FIONBIO, &nonblocking) != 0)
@@ -71,7 +71,7 @@ bool ConnectWithTimeout(SOCKET socket, const ADDRINFOW &address)
 		fd_set failed{};
 		FD_SET(socket, &writable);
 		FD_SET(socket, &failed);
-		const timeval timeout{5, 0};
+		const timeval timeout{static_cast<long>(milliseconds / 1000), static_cast<long>(milliseconds % 1000) * 1000};
 		if (select(0, nullptr, &writable, &failed, &timeout) <= 0 || !FD_ISSET(socket, &writable))
 			return false;
 		int error = 0;
@@ -114,7 +114,7 @@ RDSocket::~RDSocket()
 		closesocket(m_socket);
 }
 
-bool RDSocket::connectTo(const std::wstring &host, unsigned short port)
+bool RDSocket::connectTo(const std::wstring &host, unsigned short port, DWORD timeout)
 {
 	ADDRINFOW hints{};
 	hints.ai_socktype = SOCK_STREAM;
@@ -127,7 +127,7 @@ bool RDSocket::connectTo(const std::wstring &host, unsigned short port)
 		const SOCKET candidate = socket(address->ai_family, SOCK_STREAM, IPPROTO_TCP);
 		if (candidate == INVALID_SOCKET)
 			continue;
-		if (EnableInteractiveSending(candidate) && ConnectWithTimeout(candidate, *address))
+		if (EnableInteractiveSending(candidate) && ConnectWithTimeout(candidate, *address, timeout))
 		{
 			m_socket = candidate;
 			break;
@@ -228,10 +228,10 @@ RDTlsStream::~RDTlsStream()
 		FreeCredentialsHandle(&m_credentials);
 }
 
-bool RDTlsStream::connectTo(const std::wstring &address, const std::wstring &pin, std::wstring &error)
+bool RDTlsStream::connectTo(const std::wstring &address, const std::wstring &pin, std::wstring &error, DWORD timeout)
 {
 	std::wstring host;
-	if (!connectTransport(address, host))
+	if (!connectTransport(address, host, timeout))
 	{
 		error = m_kcp ? L"KCP" : L"TCP";
 		return false;
@@ -270,13 +270,13 @@ std::wstring RDTlsStream::ReadPeerFingerprint(const std::wstring &address, RDTra
 	return fingerprint;
 }
 
-bool RDTlsStream::connectTransport(const std::wstring &address, std::wstring &host)
+bool RDTlsStream::connectTransport(const std::wstring &address, std::wstring &host, DWORD timeout)
 {
 	unsigned short port = 0;
 	if (!SplitAddress(address, host, port)
-		|| !(m_kcp ? m_kcp->connectTo(host, port) : m_socket.connectTo(host, port)))
+		|| !(m_kcp ? m_kcp->connectTo(host, port) : m_socket.connectTo(host, port, timeout ? timeout : 5000)))
 		return false;
-	setReadTimeout(m_kcp ? 3500 : 10000);
+	setReadTimeout(timeout ? timeout : m_kcp ? 3500 : 10000);
 	return true;
 }
 

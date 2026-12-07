@@ -10,14 +10,14 @@ endif()
 function(add_remote_desk target)
     add_executable(${target} WIN32
         src/main.cpp src/connection.cpp src/relaystream.cpp src/kcpsocket.cpp
-        src/screen.cpp src/preferences.cpp src/strings.rc
+        src/screen.cpp src/preferences.cpp src/filetransfer.cpp src/strings.rc
     )
     target_compile_features(${target} PRIVATE cxx_std_17)
     target_compile_definitions(${target} PRIVATE
         UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN SECURITY_WIN32 WINVER=0x0601 _WIN32_WINNT=0x0601
     )
     target_link_libraries(${target} PRIVATE
-        gdiplus comctl32 dwmapi ole32 oleaut32 ws2_32 secur32 crypt32 advapi32 bcrypt kcp
+        gdiplus comctl32 comdlg32 dwmapi ole32 oleaut32 ws2_32 secur32 crypt32 advapi32 bcrypt kcp
     )
 
     if(MSVC)
