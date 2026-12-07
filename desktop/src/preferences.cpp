@@ -54,6 +54,11 @@ std::wstring LoadProtectedKey(const wchar_t *path)
 	return result;
 }
 
+std::wstring RelayPresetPath(const RDRelayPreset &preset)
+{
+	return std::wstring(L"Software\\RemoteDesk\\RelayPresets\\") + preset.m_id;
+}
+
 RDConnectionSettings LoadSettings(const wchar_t *path, bool transportEnabled)
 {
 	RDConnectionSettings settings;
@@ -100,7 +105,9 @@ bool SaveSettings(const wchar_t *path, const RDConnectionSettings &settings, boo
 			saved = false;
 		}
 	}
-	saved = saved && SaveText(key, L"TlsSha256", settings.m_fingerprint);
+	const bool usesDefault = CompareStringOrdinal(settings.m_fingerprint.c_str(), -1,
+		DefaultRelayFingerprint(settings.m_address), -1, TRUE) == CSTR_EQUAL;
+	saved = saved && SaveText(key, L"TlsSha256", usesDefault ? L"" : settings.m_fingerprint);
 	if (transportEnabled)
 	{
 		const wchar_t *transport = L"auto";
@@ -116,6 +123,16 @@ bool SaveSettings(const wchar_t *path, const RDConnectionSettings &settings, boo
 
 } // namespace
 
+const wchar_t *DefaultRelayFingerprint(std::wstring_view address)
+{
+	for (const auto &preset : RELAY_PRESETS)
+	{
+		if (address == preset.m_address)
+			return preset.m_defaultFingerprint;
+	}
+	return L"";
+}
+
 RDConnectionSettings LoadPreferences(bool host)
 {
 	auto settings = LoadSettings(PreferencesPath(host), !host);
@@ -123,12 +140,12 @@ RDConnectionSettings LoadPreferences(bool host)
 	{
 		if (settings.m_address != preset.m_address)
 			continue;
-		auto shared = LoadRelayPreset(preset);
-		if (!shared.m_apiKey.empty())
-		{
+		auto shared = LoadSettings(RelayPresetPath(preset).c_str(), false);
+		const bool hasSharedKey = !shared.m_apiKey.empty();
+		if (hasSharedKey)
 			settings.m_apiKey = std::move(shared.m_apiKey);
+		if (!shared.m_fingerprint.empty() && (hasSharedKey || settings.m_fingerprint.empty()))
 			settings.m_fingerprint = std::move(shared.m_fingerprint);
-		}
 		break;
 	}
 	const auto overrideAddress = ReadEnvironment(L"REMOTE_DESK_RELAY");
@@ -144,6 +161,8 @@ RDConnectionSettings LoadPreferences(bool host)
 	const auto overrideFingerprint = ReadEnvironment(L"REMOTE_DESK_TLS_SHA256");
 	if (!overrideFingerprint.empty())
 		settings.m_fingerprint = overrideFingerprint;
+	if (settings.m_fingerprint.empty())
+		settings.m_fingerprint = DefaultRelayFingerprint(settings.m_address);
 	return settings;
 }
 
@@ -166,16 +185,16 @@ bool SaveCustomRelay(bool host, const RDConnectionSettings &settings)
 
 RDConnectionSettings LoadRelayPreset(const RDRelayPreset &preset)
 {
-	const auto path = std::wstring(L"Software\\RemoteDesk\\RelayPresets\\") + preset.m_id;
-	auto settings = LoadSettings(path.c_str(), false);
+	auto settings = LoadSettings(RelayPresetPath(preset).c_str(), false);
 	settings.m_address = preset.m_address;
+	if (settings.m_fingerprint.empty())
+		settings.m_fingerprint = preset.m_defaultFingerprint;
 	return settings;
 }
 
 bool SaveRelayPreset(const RDRelayPreset &preset, const RDConnectionSettings &settings)
 {
-	const auto path = std::wstring(L"Software\\RemoteDesk\\RelayPresets\\") + preset.m_id;
-	return SaveSettings(path.c_str(), settings, false);
+	return SaveSettings(RelayPresetPath(preset).c_str(), settings, false);
 }
 
 } // namespace rd

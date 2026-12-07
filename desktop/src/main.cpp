@@ -543,7 +543,12 @@ void RDApplication::showRelayDraft()
 	SendMessageW(m_address, EM_SETREADONLY, m_relayIndex != CUSTOM_RELAY, 0);
 	SetWindowTextW(m_address, settings.m_address.c_str());
 	SetWindowTextW(m_key, settings.m_apiKey.c_str());
-	SetWindowTextW(m_fingerprint, settings.m_fingerprint.c_str());
+	const auto *defaultFingerprint = rd::DefaultRelayFingerprint(settings.m_address);
+	const bool usesDefault = CompareStringOrdinal(settings.m_fingerprint.c_str(), -1, defaultFingerprint, -1, TRUE)
+		== CSTR_EQUAL;
+	SetWindowTextW(m_fingerprint, usesDefault ? L"" : settings.m_fingerprint.c_str());
+	const auto hint = *defaultFingerprint ? RID_TLS_PRESET_FINGERPRINT_HINT : RID_TLS_FINGERPRINT_HINT;
+	SendMessageW(m_fingerprint, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(Text(hint).c_str()));
 	if (m_transport)
 		SendMessageW(m_transport, CB_SETCURSEL, static_cast<WPARAM>(settings.m_transport), 0);
 	m_loadingRelay = false;
@@ -558,6 +563,8 @@ rd::RDConnectionSettings RDApplication::relayDraft() const
 	if (settings.m_address.empty() || (settings.m_address != m_relays[m_relayIndex].m_settings.m_address
 		&& CompareStringOrdinal(fingerprint.c_str(), -1, settings.m_fingerprint.c_str(), -1, TRUE) == CSTR_EQUAL))
 		fingerprint.clear();
+	if (fingerprint.empty())
+		fingerprint = rd::DefaultRelayFingerprint(settings.m_address);
 	settings.m_fingerprint = std::move(fingerprint);
 	if (m_transport)
 	{

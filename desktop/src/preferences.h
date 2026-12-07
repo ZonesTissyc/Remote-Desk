@@ -9,6 +9,7 @@
 #include "connection.h"
 
 #include <array>
+#include <string_view>
 
 namespace rd
 {
@@ -17,13 +18,15 @@ struct RDRelayPreset
 {
 	const wchar_t *m_id;
 	const wchar_t *m_address;
+	const wchar_t *m_defaultFingerprint = L"";
 };
 
 inline constexpr std::array<RDRelayPreset, 2> RELAY_PRESETS{{
 	{L"Pve", L"192.168.31.150:18443"},
-	{L"Wuhan", L"8.148.72.117:18000"}
+	{L"Wuhan", L"8.148.72.117:18000", L"201AC2F0B7402A6B69F63ED1AAA59BB02D1B35B5FDFCCD26F033239266774D3D"}
 }};
 
+const wchar_t *DefaultRelayFingerprint(std::wstring_view address);
 RDConnectionSettings LoadPreferences(bool host);
 bool SavePreferences(bool host, const RDConnectionSettings &settings);
 RDConnectionSettings LoadCustomRelay(bool host);

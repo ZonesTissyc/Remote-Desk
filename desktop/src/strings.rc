@@ -102,4 +102,5 @@ BEGIN
     RID_DESKTOP_DROP_HINT   "可拖入文件发送到被控桌面"
     RID_DESKTOP_FILE_OFFER  "主控端发送了文件。确认后将保存到本机桌面。"
     RID_DESKTOP_FILE_UNAVAILABLE "无法在桌面保存此文件，请使用「共享工具」选择保存位置。"
+    RID_TLS_PRESET_FINGERPRINT_HINT "留空使用服务器预设的证书指纹"
 END
