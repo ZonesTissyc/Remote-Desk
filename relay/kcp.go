@@ -27,6 +27,8 @@ func (l kcpRelayListener) Accept() (net.Conn, error) {
 	conn.SetMtu(1200)
 	conn.SetWindowSize(512, 512)
 	conn.SetNoDelay(1, 10, 2, 0)
+	// Send ACKs promptly so senders can advance their congestion windows without waiting for a timer tick.
+	conn.SetACKNoDelay(true)
 	return conn, nil
 }
 
