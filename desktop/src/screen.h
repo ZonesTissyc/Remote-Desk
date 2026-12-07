@@ -23,6 +23,8 @@ constexpr UINT SESSION_TOOLS = WM_APP + 8;
 constexpr UINT SESSION_FILE_ACTION = WM_APP + 10;
 constexpr size_t SESSION_MESSAGE_LIMIT = CONST_MAX_CHANNEL_MESSAGE_SIZE / sizeof(wchar_t) - 1;
 using RDSessionMessage = std::function<void(std::wstring_view)>;
+using RDCanDropFile = std::function<bool()>;
+using RDDropFile = std::function<bool(const std::wstring &)>;
 
 class RDScreenHost
 {
@@ -64,6 +66,7 @@ public:
 	void setSessionReceiver(RDSessionMessage receiver);
 	bool sendSessionMessage(std::wstring_view message) const;
 	void showSessionTools(bool visible);
+	bool registerFileDrop(RDCanDropFile canDrop, RDDropFile onDrop);
 	void setFileTransferActive(bool active);
 	HWND window() const;
 	void close();
@@ -109,6 +112,7 @@ private:
 	bool m_fullscreenHotkey = false;
 	bool m_sessionToolsAvailable = false;
 	bool m_fileTransferActive = false;
+	bool m_fileDropRegistered = false;
 	ATL::CComPtr<IRDPSRAPIViewer> m_viewer;
 	ATL::CComPtr<IRDPSRAPIVirtualChannel> m_channel;
 	RDSessionMessage m_receiveSession;

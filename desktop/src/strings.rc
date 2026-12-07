@@ -99,4 +99,7 @@ BEGIN
     RID_FILE_OFFER          "对方发送了文件。请选择保存位置，或取消接收。"
     RID_FILE_EXISTS         "目标文件已存在，请选择一个新文件名。"
     RID_FILE_CORRUPT        "文件校验失败，重新发送可从头开始。"
+    RID_DESKTOP_DROP_HINT   "可拖入文件发送到被控桌面"
+    RID_DESKTOP_FILE_OFFER  "主控端发送了文件。确认后将保存到本机桌面。"
+    RID_DESKTOP_FILE_UNAVAILABLE "无法在桌面保存此文件，请使用「共享工具」选择保存位置。"
 END

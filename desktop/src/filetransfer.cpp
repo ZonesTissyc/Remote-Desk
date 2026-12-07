@@ -140,15 +140,17 @@ bool Active(RDFileState state)
 
 std::wstring EncodeFileOffer(const RDFileOffer &offer)
 {
-	return L"FILE " + offer.m_token + L" " + offer.m_digest + L" " + std::to_wstring(offer.m_size)
+	const auto prefix = offer.m_destination == RDFileDestination::Desktop ? L"FILED " : L"FILE ";
+	return prefix + offer.m_token + L" " + offer.m_digest + L" " + std::to_wstring(offer.m_size)
 		+ L" " + offer.m_name;
 }
 
 bool DecodeFileOffer(std::wstring_view message, RDFileOffer &offer)
 {
-	if (message.substr(0, 5) != L"FILE ")
+	const bool desktop = message.substr(0, 6) == L"FILED ";
+	if (!desktop && message.substr(0, 5) != L"FILE ")
 		return false;
-	message.remove_prefix(5);
+	message.remove_prefix(desktop ? 6 : 5);
 	const size_t tokenEnd = message.find(L' ');
 	if (tokenEnd == std::wstring_view::npos || !IsHex(message.substr(0, tokenEnd), 48))
 		return false;
@@ -168,7 +170,8 @@ bool DecodeFileOffer(std::wstring_view message, RDFileOffer &offer)
 		|| name.find_first_of(L"\\/:*?\"<>|") != std::wstring_view::npos
 		|| std::any_of(name.begin(), name.end(), [](wchar_t character) { return character < L' '; }))
 		return false;
-	offer = {std::wstring(token), std::wstring(digest), std::wstring(name), size};
+	offer = {std::wstring(token), std::wstring(digest), std::wstring(name), size,
+		desktop ? RDFileDestination::Desktop : RDFileDestination::ChosenPath};
 	return true;
 }
 
@@ -209,13 +212,14 @@ void RDFileTransfer::prepareWorker()
 	m_offerAccepted = false;
 }
 
-bool RDFileTransfer::send(const RDConnectionSettings &settings, const std::wstring &code, const std::wstring &path)
+bool RDFileTransfer::send(const RDConnectionSettings &settings, const std::wstring &code, const std::wstring &path,
+	RDFileDestination destination)
 {
 	if (isBusy())
 		return false;
 	prepareWorker();
 	setProgress(RDFileState::Preparing, 0, 0);
-	m_worker = std::thread(&RDFileTransfer::runSender, this, settings, code, path);
+	m_worker = std::thread(&RDFileTransfer::runSender, this, settings, code, path, destination);
 	return true;
 }
 
@@ -285,7 +289,8 @@ std::shared_ptr<RDTlsStream> RDFileTransfer::openRelay(const RDConnectionSetting
 	return stream;
 }
 
-void RDFileTransfer::runSender(const RDConnectionSettings &settings, const std::wstring &code, const std::wstring &path)
+void RDFileTransfer::runSender(const RDConnectionSettings &settings, const std::wstring &code, const std::wstring &path,
+	RDFileDestination destination)
 {
 	const HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
 		FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
@@ -296,6 +301,7 @@ void RDFileTransfer::runSender(const RDConnectionSettings &settings, const std::
 	}
 	ATL::CHandle file(handle);
 	RDFileOffer offer;
+	offer.m_destination = destination;
 	std::array<BYTE, 24> token{};
 	if (!FileSize(file, offer.m_size)
 		|| BCryptGenRandom(nullptr, token.data(), static_cast<ULONG>(token.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)

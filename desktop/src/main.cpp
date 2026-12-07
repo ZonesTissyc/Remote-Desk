@@ -8,6 +8,7 @@
 #include <commdlg.h>
 #include <dwmapi.h>
 #include <ole2.h>
+#include <shlobj.h>
 
 #include <algorithm>
 #include <chrono>
@@ -193,6 +194,43 @@ std::wstring SelectFile(HWND parent, const std::wstring &name = {})
 	return GetSaveFileNameW(&dialog) ? std::wstring(path.data()) : std::wstring{};
 }
 
+bool IsReservedDeviceName(const std::wstring &name)
+{
+	const auto stem = Trim(name.substr(0, name.find(L'.')));
+	constexpr const wchar_t *reserved[]{L"CON", L"PRN", L"AUX", L"NUL", L"CONIN$", L"CONOUT$"};
+	for (const auto device : reserved)
+	{
+		if (CompareStringOrdinal(stem.c_str(), -1, device, -1, TRUE) == CSTR_EQUAL)
+			return true;
+	}
+	return stem.size() == 4 && (CompareStringOrdinal(stem.c_str(), 3, L"COM", 3, TRUE) == CSTR_EQUAL
+		|| CompareStringOrdinal(stem.c_str(), 3, L"LPT", 3, TRUE) == CSTR_EQUAL)
+		&& std::wstring_view(L"0123456789\u00b9\u00b2\u00b3").find(stem.back()) != std::wstring_view::npos;
+}
+
+std::wstring DesktopFilePath(const std::wstring &name)
+{
+	wchar_t desktop[MAX_PATH]{};
+	if (name.empty() || name.back() == L'.' || name.back() == L' ' || IsReservedDeviceName(name)
+		|| FAILED(SHGetFolderPathW(nullptr, CSIDL_DESKTOPDIRECTORY | CSIDL_FLAG_CREATE, nullptr,
+			SHGFP_TYPE_CURRENT, desktop)))
+		return {};
+	const auto directory = std::wstring(desktop) + L"\\";
+	const auto dot = name.find_last_of(L'.');
+	const auto stem = dot && dot != std::wstring::npos ? name.substr(0, dot) : name;
+	const auto extension = name.substr(stem.size());
+	for (unsigned int index = 0; index < 1000; ++index)
+	{
+		const auto uniqueName = index ? stem + L" (" + std::to_wstring(index) + L")" + extension : name;
+		if (uniqueName.size() > 255)
+			return {};
+		const auto path = directory + uniqueName;
+		if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES)
+			return GetLastError() == ERROR_FILE_NOT_FOUND ? path : std::wstring{};
+	}
+	return {};
+}
+
 std::wstring StatusCode(HRESULT result)
 {
 	wchar_t status[12]{};
@@ -267,6 +305,8 @@ private:
 	void showSessionTools();
 	void handleFullscreenFile(HWND viewer);
 	void startFileTransfer();
+	bool sendFile(const std::wstring &path, rd::RDFileDestination destination);
+	bool canDropFile() const;
 	HWND sessionDialogOwner() const;
 	void postSession(std::wstring_view data);
 	void receiveSession(const RDSessionEvent &event);
@@ -317,6 +357,8 @@ private:
 	bool m_remoteClipboard = false;
 	bool m_receivingClipboard = false;
 	bool m_promptingForFile = false;
+	bool m_peerDesktopDrop = false;
+	bool m_registeredFileDrop = false;
 	std::wstring m_clipboardBuffer;
 	std::wstring m_sessionCode;
 	std::unique_ptr<rd::RDFileTransfer> m_file;
@@ -687,6 +729,8 @@ void RDApplication::stop()
 	m_file.reset();
 	m_sessionCode.clear();
 	m_sessionReady = false;
+	m_peerDesktopDrop = false;
+	m_registeredFileDrop = false;
 	m_clipboardEnabled = !IS_HOST;
 	m_remoteClipboard = false;
 	m_receivingClipboard = false;
@@ -781,6 +825,13 @@ void RDApplication::receiveTransport(LPARAM lParam)
 		}
 		else
 		{
+			const auto generation = m_generation;
+			m_registeredFileDrop = m_viewer->registerFileDrop(
+				[this, generation] { return generation == m_generation && canDropFile(); },
+				[this, generation](const std::wstring &path) {
+					return generation == m_generation && canDropFile()
+						&& sendFile(path, rd::RDFileDestination::Desktop);
+				});
 			m_viewer->setFullscreenStatus(event->m_transport == rd::RDTransport::Kcp ? L"KCP" : L"TCP", [this] {
 				return m_connection ? m_connection->relayLatencyMilliseconds() : 0;
 			});
@@ -972,6 +1023,7 @@ void RDApplication::receiveSession(const RDSessionEvent &event)
 		if (IS_HOST)
 		{
 			sendSession(L"AVAILABLE");
+			sendSession(L"DESKTOP-DROP 1");
 			sendSession(m_clipboardEnabled ? L"CLIP 1" : L"CLIP 0");
 		}
 		else if (first)
@@ -984,6 +1036,17 @@ void RDApplication::receiveSession(const RDSessionEvent &event)
 	}
 	if (!m_sessionReady)
 		return;
+	if (!IS_HOST && data == L"DESKTOP-DROP 1")
+	{
+		if (!m_peerDesktopDrop && m_registeredFileDrop)
+		{
+			m_viewerConnectionDetails += L"   |   " + Text(RID_DESKTOP_DROP_HINT);
+			m_viewer->setConnectionInfo(Text(m_active ? RID_VIEWER_CONNECTED : RID_VIEWER_CONNECTING)
+				+ m_viewerConnectionDetails);
+		}
+		m_peerDesktopDrop = true;
+		return;
+	}
 	if (!IS_HOST && (data == L"CLIP 1" || data == L"CLIP 0"))
 	{
 		m_remoteClipboard = data == L"CLIP 1";
@@ -1031,7 +1094,8 @@ void RDApplication::receiveSession(const RDSessionEvent &event)
 
 void RDApplication::acceptFile(const rd::RDFileOffer &offer)
 {
-	if (m_promptingForFile || (m_file && m_file->isBusy()))
+	const bool desktop = offer.m_destination == rd::RDFileDestination::Desktop;
+	if ((desktop && !IS_HOST) || m_promptingForFile || (m_file && m_file->isBusy()))
 	{
 		sendSession(L"FR " + offer.m_token);
 		return;
@@ -1040,12 +1104,16 @@ void RDApplication::acceptFile(const rd::RDFileOffer &offer)
 	const auto peer = m_sessionPeer;
 	m_promptingForFile = true;
 	const auto title = Text(RID_FILE_RECEIVE);
-	const auto question = Text(RID_FILE_OFFER) + L"\n\n" + offer.m_name + L"\n"
+	const auto question = Text(desktop ? RID_DESKTOP_FILE_OFFER : RID_FILE_OFFER) + L"\n\n" + offer.m_name + L"\n"
 		+ std::to_wstring(offer.m_size) + L" bytes";
 	const auto choice = MessageBoxW(sessionDialogOwner(), question.c_str(), title.c_str(), MB_OKCANCEL | MB_ICONINFORMATION);
 	std::wstring path;
 	if (choice == IDOK && generation == m_generation && peer == m_sessionPeer)
-		path = SelectFile(sessionDialogOwner(), offer.m_name);
+	{
+		path = desktop ? DesktopFilePath(offer.m_name) : SelectFile(sessionDialogOwner(), offer.m_name);
+		if (desktop && path.empty())
+			showFeedback(Text(RID_DESKTOP_FILE_UNAVAILABLE), true);
+	}
 	m_promptingForFile = false;
 	if (generation != m_generation || peer != m_sessionPeer || !m_sessionReady)
 		return;
@@ -1141,14 +1209,24 @@ void RDApplication::startFileTransfer()
 	m_promptingForFile = false;
 	if (path.empty() || generation != m_generation || peer != m_sessionPeer || !m_sessionReady)
 		return;
+	sendFile(path, rd::RDFileDestination::ChosenPath);
+}
+
+bool RDApplication::canDropFile() const
+{
+	return m_viewer && m_sessionReady && m_peerDesktopDrop && !m_promptingForFile && (!m_file || !m_file->isBusy());
+}
+
+bool RDApplication::sendFile(const std::wstring &path, rd::RDFileDestination destination)
+{
 	if (!m_file)
 		m_file = std::make_unique<rd::RDFileTransfer>();
-	if (m_file->send(m_settings, m_sessionCode, path))
-	{
-		if (m_viewer)
-			m_viewer->setFileTransferActive(true);
-		SetTimer(m_window, FILE_PROGRESS_TIMER, 200, nullptr);
-	}
+	if (!m_file->send(m_settings, m_sessionCode, path, destination))
+		return false;
+	if (m_viewer)
+		m_viewer->setFileTransferActive(true);
+	SetTimer(m_window, FILE_PROGRESS_TIMER, 200, nullptr);
+	return true;
 }
 
 void RDApplication::updateFileProgress()

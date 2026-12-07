@@ -14,12 +14,18 @@
 namespace rd
 {
 
+enum class RDFileDestination
+{
+	ChosenPath, Desktop
+};
+
 struct RDFileOffer
 {
 	std::wstring m_token;
 	std::wstring m_digest;
 	std::wstring m_name;
 	std::uint64_t m_size = 0;
+	RDFileDestination m_destination = RDFileDestination::ChosenPath;
 };
 
 std::wstring EncodeFileOffer(const RDFileOffer &offer);
@@ -43,7 +49,8 @@ public:
 	RDFileTransfer() = default;
 	~RDFileTransfer();
 	bool isBusy() const;
-	bool send(const RDConnectionSettings &settings, const std::wstring &code, const std::wstring &path);
+	bool send(const RDConnectionSettings &settings, const std::wstring &code, const std::wstring &path,
+		RDFileDestination destination);
 	bool receive(const RDConnectionSettings &settings, const std::wstring &code, const std::wstring &path,
 		const RDFileOffer &offer);
 	bool takeOffer(RDFileOffer &offer);
@@ -54,7 +61,8 @@ public:
 private:
 	RDFileTransfer(const RDFileTransfer &) = delete;
 	RDFileTransfer &operator=(const RDFileTransfer &) = delete;
-	void runSender(const RDConnectionSettings &settings, const std::wstring &code, const std::wstring &path);
+	void runSender(const RDConnectionSettings &settings, const std::wstring &code, const std::wstring &path,
+		RDFileDestination destination);
 	void runReceiver(const RDConnectionSettings &settings, const std::wstring &code, const std::wstring &path,
 		const RDFileOffer &offer);
 	std::shared_ptr<RDTlsStream> openRelay(const RDConnectionSettings &settings, const std::wstring &code,

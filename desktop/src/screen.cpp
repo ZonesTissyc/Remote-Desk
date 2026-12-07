@@ -8,6 +8,7 @@
 #include <atlhost.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <shellapi.h>
 
 #include <algorithm>
 #include <atomic>
@@ -32,6 +33,98 @@ constexpr UINT_PTR FULLSCREEN_TIMER = 1;
 constexpr UINT REMOTE_SIZE_CHANGED = WM_APP + 1;
 constexpr int BANNER_ANIMATION_MS = 160;
 constexpr wchar_t SESSION_CHANNEL[] = L"RDTools";
+
+class RDFileDropTarget final : public IDropTarget
+{
+public:
+	RDFileDropTarget(HWND window, RDCanDropFile canDrop, RDDropFile onDrop)
+		: m_window(window), m_canDrop(std::move(canDrop)), m_onDrop(std::move(onDrop))
+	{
+	}
+
+	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **result) override
+	{
+		if (!result)
+			return E_POINTER;
+		*result = nullptr;
+		if (iid != IID_IUnknown && iid != IID_IDropTarget)
+			return E_NOINTERFACE;
+		*result = static_cast<IDropTarget *>(this);
+		AddRef();
+		return S_OK;
+	}
+
+	ULONG STDMETHODCALLTYPE AddRef() override { return ++m_references; }
+
+	ULONG STDMETHODCALLTYPE Release() override
+	{
+		const auto references = --m_references;
+		if (!references)
+			delete this;
+		return references;
+	}
+
+	HRESULT STDMETHODCALLTYPE DragEnter(IDataObject *data, DWORD, POINTL, DWORD *effect) override
+	{
+		m_path = (*effect & DROPEFFECT_COPY) && allowsDrop() ? filePath(data) : std::wstring{};
+		return DragOver(0, {}, effect);
+	}
+
+	HRESULT STDMETHODCALLTYPE DragOver(DWORD, POINTL, DWORD *effect) override
+	{
+		const bool allowed = !m_path.empty() && allowsDrop();
+		*effect = allowed ? *effect & DROPEFFECT_COPY : DROPEFFECT_NONE;
+		return S_OK;
+	}
+
+	HRESULT STDMETHODCALLTYPE DragLeave() override
+	{
+		m_path.clear();
+		return S_OK;
+	}
+
+	HRESULT STDMETHODCALLTYPE Drop(IDataObject *, DWORD, POINTL, DWORD *effect) override
+	{
+		const auto path = std::move(m_path);
+		m_path.clear();
+		const bool copied = !path.empty() && (*effect & DROPEFFECT_COPY) && allowsDrop() && m_onDrop(path);
+		*effect = copied ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+		return S_OK;
+	}
+
+private:
+	~RDFileDropTarget() = default;
+
+	bool allowsDrop() const
+	{
+		return IsWindowEnabled(m_window) && (GetWindowLongPtrW(m_window, GWL_STYLE) & WS_POPUP) == 0 && m_canDrop();
+	}
+
+	static std::wstring filePath(IDataObject *data)
+	{
+		FORMATETC format{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+		STGMEDIUM medium{};
+		if (!data || FAILED(data->GetData(&format, &medium)))
+			return {};
+		std::wstring path;
+		const auto drop = reinterpret_cast<HDROP>(medium.hGlobal);
+		if (medium.tymed == TYMED_HGLOBAL && drop && DragQueryFileW(drop, 0xffffffff, nullptr, 0) == 1)
+		{
+			const auto length = DragQueryFileW(drop, 0, nullptr, 0);
+			path.resize(static_cast<size_t>(length) + 1);
+			path.resize(DragQueryFileW(drop, 0, path.data(), length + 1));
+		}
+		ReleaseStgMedium(&medium);
+		const auto attributes = path.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(path.c_str());
+		return attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) ? std::wstring{} : path;
+	}
+
+	ULONG m_references = 1;
+	HWND m_window;
+	RDCanDropFile m_canDrop;
+	RDDropFile m_onDrop;
+	std::wstring m_path;
+};
 
 template<class T>
 void CreateSessionChannel(T *session, ATL::CComPtr<IRDPSRAPIVirtualChannel> &channel)
@@ -495,6 +588,14 @@ bool RDScreenViewer::sendSessionMessage(std::wstring_view message) const
 	return SendSessionData(m_channel, CONST_ATTENDEE_ID_HOST, message);
 }
 
+bool RDScreenViewer::registerFileDrop(RDCanDropFile canDrop, RDDropFile onDrop)
+{
+	ATL::CComPtr<IDropTarget> target;
+	target.Attach(new RDFileDropTarget(m_frame, std::move(canDrop), std::move(onDrop)));
+	m_fileDropRegistered = SUCCEEDED(RegisterDragDrop(m_frame, target));
+	return m_fileDropRegistered;
+}
+
 void RDScreenViewer::showSessionTools(bool visible)
 {
 	m_sessionToolsAvailable = visible;
@@ -742,6 +843,11 @@ void RDScreenViewer::layout()
 
 void RDScreenViewer::close()
 {
+	if (m_fileDropRegistered)
+	{
+		RevokeDragDrop(m_frame);
+		m_fileDropRegistered = false;
+	}
 	if (m_events && m_cookie)
 		m_events->Unadvise(m_cookie);
 	m_cookie = 0;
