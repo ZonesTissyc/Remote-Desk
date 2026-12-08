@@ -369,6 +369,8 @@ private:
 	rd::RDConnectionSettings relayDraft() const;
 	void selectRelay();
 	void startRelayCheck(size_t index);
+	void startRelayCheck(RDRelayRow &row, const rd::RDConnectionSettings &settings);
+	void refreshHomeRelay();
 	void pollRelayChecks();
 	void drawRelayRow(const DRAWITEMSTRUCT &item) const;
 	void confirmRelayCertificate(const std::wstring &fingerprint);
@@ -477,6 +479,7 @@ private:
 	rd::RDConnectionSettings m_settings;
 	size_t m_relayIndex = CUSTOM_RELAY;
 	std::array<RDRelayRow, CUSTOM_RELAY + 1> m_relays;
+	RDRelayRow m_homeRelay;
 	std::wstring m_feedback;
 	std::unique_ptr<rd::RDConnection> m_connection;
 	std::unique_ptr<rd::RDScreenHost> m_sharer;
@@ -643,6 +646,10 @@ void RDApplication::openScreen(bool settings)
 		for (size_t index = 0; index < m_relays.size(); ++index)
 			startRelayCheck(index);
 	}
+	else
+	{
+		refreshHomeRelay();
+	}
 	layoutScreen();
 	SetFocus(settings ? m_relayPreset : IS_HOST ? m_primary : m_code);
 }
@@ -753,9 +760,14 @@ void RDApplication::selectRelay()
 void RDApplication::startRelayCheck(size_t index)
 {
 	auto &row = m_relays[index];
+	startRelayCheck(row, index == m_relayIndex ? relayDraft() : row.m_settings);
+	InvalidateRect(m_relayPreset, nullptr, TRUE);
+}
+
+void RDApplication::startRelayCheck(RDRelayRow &row, const rd::RDConnectionSettings &settings)
+{
 	if (row.m_check.valid())
 		return;
-	const auto settings = index == m_relayIndex ? relayDraft() : row.m_settings;
 	if (settings.m_address.empty() || settings.m_apiKey.empty())
 		row.m_result = {RID_RELAY_KEY_REQUIRED, 0};
 	else if (settings.m_apiKey.find_first_of(L" \t\r\n") != std::wstring::npos)
@@ -769,12 +781,43 @@ void RDApplication::startRelayCheck(size_t index)
 		row.m_check = std::async(std::launch::async, CheckRelay, settings);
 		SetTimer(m_window, RELAY_CHECK_TIMER, 100, nullptr);
 	}
-	InvalidateRect(m_relayPreset, nullptr, TRUE);
+}
+
+void RDApplication::refreshHomeRelay()
+{
+	if (m_headless)
+		return;
+	auto &row = m_homeRelay;
+	if (row.m_settings.m_address == m_settings.m_address && row.m_settings.m_apiKey == m_settings.m_apiKey
+		&& row.m_settings.m_fingerprint == m_settings.m_fingerprint)
+		return;
+	row.m_settings = m_settings;
+	++row.m_revision;
+	row.m_result = {RID_RELAY_TESTING, 0};
+	startRelayCheck(row, row.m_settings);
 }
 
 void RDApplication::pollRelayChecks()
 {
 	bool pending = false;
+	auto &home = m_homeRelay;
+	if (home.m_check.valid())
+	{
+		if (home.m_check.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready)
+		{
+			const auto result = home.m_check.get();
+			if (home.m_checkRevision == home.m_revision)
+				home.m_result = result;
+			else
+				startRelayCheck(home, home.m_settings);
+			if (!m_settingsOpen)
+			{
+				const RECT footer{0, pixels(screenHeight() - FOOTER_HEIGHT), pixels(WINDOW_WIDTH), pixels(screenHeight())};
+				InvalidateRect(m_window, &footer, FALSE);
+			}
+		}
+		pending = home.m_check.valid();
+	}
 	for (size_t index = 0; index < m_relays.size(); ++index)
 	{
 		auto &row = m_relays[index];
@@ -979,6 +1022,7 @@ void RDApplication::confirmRelayCertificate(const std::wstring &fingerprint)
 		return;
 	}
 	m_settings = std::move(settings);
+	refreshHomeRelay();
 	primaryAction();
 }
 
@@ -1978,7 +2022,14 @@ void RDApplication::drawFooter(Gdiplus::Graphics &graphics) const
 	if (!m_settingsOpen)
 	{
 		const bool configured = !m_settings.m_address.empty();
-		const auto status = configured ? Text(RID_CONFIGURED) + m_settings.m_address : Text(RID_UNCONFIGURED);
+		auto status = Text(RID_UNCONFIGURED);
+		if (configured)
+		{
+			const auto &result = m_homeRelay.m_result;
+			const auto latency = result.m_label == RID_RELAY_REACHABLE ? std::to_wstring(result.m_latency) + L" ms"
+				: Text(result.m_label);
+			status = Text(RID_CONFIGURED) + latency + L" · " + Text(RELAY_LABELS[RelayIndex(m_settings.m_address)]);
+		}
 		ui::dot(graphics, FORM_X + 3, static_cast<float>(footerY + 28), 3,
 			configured ? ui::action : Gdiplus::Color(119, 129, 145));
 		ui::text(graphics, status.c_str(), {FORM_X + 13, static_cast<float>(footerY + 14),
