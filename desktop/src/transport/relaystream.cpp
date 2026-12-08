@@ -8,6 +8,7 @@
 #include <schannel.h>
 #include <wincrypt.h>
 #include <ws2tcpip.h>
+#include <objbase.h>
 
 // Expose the TCP statistics layout without changing the minimum supported Windows version.
 #pragma push_macro("NTDDI_VERSION")
@@ -106,12 +107,32 @@ int HexValue(wchar_t character)
 	return -1;
 }
 
+std::wstring FormatFingerprint(const std::array<BYTE, 32> &digest)
+{
+	constexpr wchar_t hex[] = L"0123456789ABCDEF";
+	std::wstring fingerprint;
+	for (const auto byte : digest)
+	{
+		fingerprint += hex[byte >> 4];
+		fingerprint += hex[byte & 0x0f];
+	}
+	return fingerprint;
+}
+
 } // namespace
 
 RDSocket::~RDSocket()
 {
+	close();
+}
+
+void RDSocket::close()
+{
 	if (m_socket != INVALID_SOCKET)
+	{
 		closesocket(m_socket);
+		m_socket = INVALID_SOCKET;
+	}
 }
 
 bool RDSocket::connectTo(const std::wstring &host, unsigned short port, DWORD timeout)
@@ -140,24 +161,51 @@ bool RDSocket::connectTo(const std::wstring &host, unsigned short port, DWORD ti
 
 bool RDSocket::listenLocal(unsigned short &port)
 {
+	return listen(INADDR_LOOPBACK, port);
+}
+
+bool RDSocket::listenDirect(unsigned short &port)
+{
+	m_socket = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
+	if (m_socket != INVALID_SOCKET)
+	{
+		const DWORD ipv6Only = 0;
+		sockaddr_in6 address{};
+		address.sin6_family = AF_INET6;
+		int size = sizeof(address);
+		auto *endpoint = reinterpret_cast<sockaddr *>(&address);
+		if (setsockopt(m_socket, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char *>(&ipv6Only),
+			sizeof(ipv6Only)) == 0 && bind(m_socket, endpoint, size) == 0 && ::listen(m_socket, 1) == 0
+			&& getsockname(m_socket, endpoint, &size) == 0)
+		{
+			port = ntohs(address.sin6_port);
+			return true;
+		}
+		close();
+	}
+	return listen(INADDR_ANY, port);
+}
+
+bool RDSocket::listen(unsigned long ip, unsigned short &port)
+{
 	m_socket = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
 	if (m_socket == INVALID_SOCKET)
 		return false;
 	sockaddr_in address{};
 	address.sin_family = AF_INET;
-	address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	address.sin_addr.s_addr = htonl(ip);
 	int size = sizeof(address);
 	if (bind(m_socket, reinterpret_cast<const sockaddr *>(&address), size) != 0
-		|| listen(m_socket, 1) != 0
+		|| ::listen(m_socket, 1) != 0
 		|| getsockname(m_socket, reinterpret_cast<sockaddr *>(&address), &size) != 0)
 		return false;
 	port = ntohs(address.sin_port);
 	return true;
 }
 
-bool RDSocket::acceptOne(const std::atomic<bool> &cancelled, RDSocket &peer) const
+bool RDSocket::acceptOne(const std::atomic<bool> &cancelled, RDSocket &peer, int intervals) const
 {
-	for (int step = 0; step < 40 && !cancelled.load(); ++step)
+	for (int step = 0; step < intervals && !cancelled.load(); ++step)
 	{
 		fd_set ready{};
 		FD_SET(m_socket, &ready);
@@ -214,6 +262,67 @@ void RDSocket::cancel() const
 		shutdown(m_socket, SD_BOTH);
 }
 
+RDDirectIdentity::~RDDirectIdentity()
+{
+	if (m_certificate)
+		CertFreeCertificateContext(m_certificate);
+	if (m_provider)
+	{
+		CryptReleaseContext(m_provider, 0);
+		HCRYPTPROV removed = 0;
+		CryptAcquireContextW(&removed, m_container.c_str(), MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES,
+			CRYPT_DELETEKEYSET | CRYPT_SILENT);
+	}
+}
+
+bool RDDirectIdentity::create()
+{
+	GUID id{};
+	wchar_t unique[40]{};
+	if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, unique, ARRAYSIZE(unique)))
+		return false;
+	m_container = std::wstring(L"RemoteDesk-") + unique;
+	if (!CryptAcquireContextW(&m_provider, m_container.c_str(), MS_ENH_RSA_AES_PROV_W,
+		PROV_RSA_AES, CRYPT_NEWKEYSET | CRYPT_SILENT))
+		return false;
+	HCRYPTKEY key = 0;
+	if (!CryptGenKey(m_provider, AT_KEYEXCHANGE, 2048 << 16, &key))
+		return false;
+	CryptDestroyKey(key);
+
+	std::array<BYTE, 128> name{};
+	DWORD bytes = static_cast<DWORD>(name.size());
+	if (!CertStrToNameW(X509_ASN_ENCODING, L"CN=RemoteDesk Direct", CERT_X500_NAME_STR, nullptr,
+		name.data(), &bytes, nullptr))
+		return false;
+	CERT_NAME_BLOB subject{bytes, name.data()};
+	CRYPT_KEY_PROV_INFO provider{};
+	provider.pwszContainerName = m_container.data();
+	provider.pwszProvName = const_cast<wchar_t *>(MS_ENH_RSA_AES_PROV_W);
+	provider.dwProvType = PROV_RSA_AES;
+	provider.dwKeySpec = AT_KEYEXCHANGE;
+	CRYPT_ALGORITHM_IDENTIFIER signature{};
+	signature.pszObjId = const_cast<char *>(szOID_RSA_SHA256RSA);
+	m_certificate = CertCreateSelfSignCertificate(m_provider, &subject, 0, &provider, &signature,
+		nullptr, nullptr, nullptr);
+	return m_certificate != nullptr;
+}
+
+PCCERT_CONTEXT RDDirectIdentity::certificate() const
+{
+	return m_certificate;
+}
+
+std::wstring RDDirectIdentity::fingerprint() const
+{
+	std::array<BYTE, 32> digest{};
+	DWORD length = static_cast<DWORD>(digest.size());
+	if (!m_certificate || !CryptHashCertificate2(L"SHA256", 0, nullptr, m_certificate->pbCertEncoded,
+		m_certificate->cbCertEncoded, digest.data(), &length) || length != digest.size())
+		return {};
+	return FormatFingerprint(digest);
+}
+
 RDTlsStream::RDTlsStream(RDTransport transport)
 {
 	if (transport == RDTransport::Kcp)
@@ -236,7 +345,7 @@ bool RDTlsStream::connectTo(const std::wstring &address, const std::wstring &pin
 		error = m_kcp ? L"KCP" : L"TCP";
 		return false;
 	}
-	const SECURITY_STATUS status = handshake(host, !pin.empty());
+	const SECURITY_STATUS status = handshake(host, !pin.empty(), timeout);
 	if (status != SEC_E_OK)
 	{
 		error = L"TLS " + FormatStatus(static_cast<unsigned long>(status));
@@ -251,6 +360,28 @@ bool RDTlsStream::connectTo(const std::wstring &address, const std::wstring &pin
 	return true;
 }
 
+bool RDTlsStream::acceptTcp(const RDSocket &listener, const std::atomic<bool> &cancelled)
+{
+	return listener.acceptOne(cancelled, m_socket, 9);
+}
+
+bool RDTlsStream::authenticateDirect(const RDDirectIdentity &identity)
+{
+	auto certificate = identity.certificate();
+	if (!certificate)
+		return false;
+	setReadTimeout(1800);
+	SCHANNEL_CRED configuration{};
+	configuration.dwVersion = SCHANNEL_CRED_VERSION;
+	configuration.cCreds = 1;
+	configuration.paCred = &certificate;
+	configuration.grbitEnabledProtocols = SP_PROT_TLS1_2_SERVER;
+	TimeStamp expiry{};
+	m_hasCredentials = AcquireCredentialsHandleW(nullptr, const_cast<wchar_t *>(UNISP_NAME_W),
+		SECPKG_CRED_INBOUND, nullptr, &configuration, nullptr, nullptr, &m_credentials, &expiry) == SEC_E_OK;
+	return m_hasCredentials && exchangeHandshake({}, true, 1800) == SEC_E_OK;
+}
+
 std::wstring RDTlsStream::ReadPeerFingerprint(const std::wstring &address, RDTransport transport)
 {
 	// This connection only reads the certificate. Application traffic requires a separate verified connection.
@@ -260,14 +391,7 @@ std::wstring RDTlsStream::ReadPeerFingerprint(const std::wstring &address, RDTra
 	if (!probe.connectTransport(address, host) || probe.handshake(host, true) != SEC_E_OK
 		|| !probe.readPeerDigest(digest.data(), static_cast<DWORD>(digest.size())))
 		return {};
-	constexpr wchar_t hex[] = L"0123456789ABCDEF";
-	std::wstring fingerprint;
-	for (const auto byte : digest)
-	{
-		fingerprint += hex[byte >> 4];
-		fingerprint += hex[byte & 0x0f];
-	}
-	return fingerprint;
+	return FormatFingerprint(digest);
 }
 
 bool RDTlsStream::connectTransport(const std::wstring &address, std::wstring &host, DWORD timeout)
@@ -280,7 +404,7 @@ bool RDTlsStream::connectTransport(const std::wstring &address, std::wstring &ho
 	return true;
 }
 
-SECURITY_STATUS RDTlsStream::handshake(const std::wstring &host, bool pinned)
+SECURITY_STATUS RDTlsStream::handshake(const std::wstring &host, bool pinned, DWORD timeout)
 {
 	SCHANNEL_CRED configuration{};
 	configuration.dwVersion = SCHANNEL_CRED_VERSION;
@@ -294,9 +418,19 @@ SECURITY_STATUS RDTlsStream::handshake(const std::wstring &host, bool pinned)
 	if (status != SEC_E_OK)
 		return status;
 	m_hasCredentials = true;
+	return exchangeHandshake(host, false, timeout);
+}
 
-	const DWORD requirements = ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT | ISC_REQ_CONFIDENTIALITY
+SECURITY_STATUS RDTlsStream::exchangeHandshake(const std::wstring &host, bool server, DWORD timeout)
+{
+	constexpr DWORD clientRequirements = ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT | ISC_REQ_CONFIDENTIALITY
 		| ISC_REQ_EXTENDED_ERROR | ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM;
+	constexpr DWORD serverRequirements = ASC_REQ_SEQUENCE_DETECT | ASC_REQ_REPLAY_DETECT | ASC_REQ_CONFIDENTIALITY
+		| ASC_REQ_EXTENDED_ERROR | ASC_REQ_ALLOCATE_MEMORY | ASC_REQ_STREAM;
+	TimeStamp expiry{};
+	const auto deadline = GetTickCount64() + timeout;
+	if (server && !readEncrypted())
+		return SEC_E_INTERNAL_ERROR;
 	for (;;)
 	{
 		SecBuffer incoming[] = {{static_cast<unsigned long>(m_encrypted.size()), SECBUFFER_TOKEN, m_encrypted.data()},
@@ -305,9 +439,12 @@ SECURITY_STATUS RDTlsStream::handshake(const std::wstring &host, bool pinned)
 		SecBuffer outgoing{0, SECBUFFER_TOKEN, nullptr};
 		SecBufferDesc output{SECBUFFER_VERSION, 1, &outgoing};
 		ULONG attributes = 0;
-		status = InitializeSecurityContextW(&m_credentials, m_hasContext ? &m_context : nullptr,
-			const_cast<wchar_t *>(host.c_str()), requirements, 0, SECURITY_NATIVE_DREP,
-			m_hasContext ? &input : nullptr, 0, &m_context, &output, &attributes, &expiry);
+		const auto previous = m_hasContext ? &m_context : nullptr;
+		const auto status = server ? AcceptSecurityContext(&m_credentials, previous, &input, serverRequirements,
+			SECURITY_NATIVE_DREP, &m_context, &output, &attributes, &expiry)
+			: InitializeSecurityContextW(&m_credentials, previous, const_cast<wchar_t *>(host.c_str()),
+				clientRequirements, 0, SECURITY_NATIVE_DREP, previous ? &input : nullptr, 0, &m_context,
+				&output, &attributes, &expiry);
 		if (status == SEC_E_OK || status == SEC_I_CONTINUE_NEEDED)
 			m_hasContext = true;
 		if (outgoing.pvBuffer)
@@ -324,8 +461,18 @@ SECURITY_STATUS RDTlsStream::handshake(const std::wstring &host, bool pinned)
 			return QueryContextAttributesW(&m_context, SECPKG_ATTR_STREAM_SIZES, &m_sizes);
 		if (status != SEC_I_CONTINUE_NEEDED && status != SEC_E_INCOMPLETE_MESSAGE)
 			return status;
-		if ((status == SEC_E_INCOMPLETE_MESSAGE || m_encrypted.empty()) && !readEncrypted())
-			return SEC_E_INTERNAL_ERROR;
+		if (status == SEC_E_INCOMPLETE_MESSAGE || m_encrypted.empty())
+		{
+			if (timeout)
+			{
+				const auto now = GetTickCount64();
+				if (now >= deadline)
+					return SEC_E_INTERNAL_ERROR;
+				setReadTimeout(static_cast<DWORD>(deadline - now));
+			}
+			if (!readEncrypted())
+				return SEC_E_INTERNAL_ERROR;
+		}
 	}
 }
 

@@ -7,25 +7,66 @@
 
 #include <wincrypt.h>
 
+#ifdef REMOTE_DESK_PUBLIC_BETA
+#include "public-beta-credentials.h"
+#endif // REMOTE_DESK_PUBLIC_BETA
+
 namespace rd
 {
 namespace
 {
 
 constexpr wchar_t REMOTE_EXECUTION_VALUE[] = L"AllowRemoteExecution";
+constexpr wchar_t CLIPBOARD_VALUE[] = L"ShareClipboard";
+constexpr wchar_t DIRECT_VALUE[] = L"AllowDirect";
+
+#ifdef REMOTE_DESK_PUBLIC_BETA
+constexpr const wchar_t *DEFAULT_RELAY_ADDRESS = WUHAN_RELAY_PRESET.m_address;
+#else
+constexpr const wchar_t *DEFAULT_RELAY_ADDRESS = L"";
+#endif // REMOTE_DESK_PUBLIC_BETA
+
+const wchar_t *PublicBetaDefaultKey(const RDConnectionSettings &settings)
+{
+#ifdef REMOTE_DESK_PUBLIC_BETA
+	if (settings.m_address == WUHAN_RELAY_PRESET.m_address && CompareStringOrdinal(settings.m_fingerprint.c_str(), -1,
+		WUHAN_RELAY_PRESET.m_defaultFingerprint, -1, TRUE) == CSTR_EQUAL)
+		return REMOTE_DESK_PUBLIC_BETA_API_KEY;
+#else
+	(void)settings;
+#endif // REMOTE_DESK_PUBLIC_BETA
+	return L"";
+}
 
 const wchar_t *PreferencesPath(bool host)
 {
 	return host ? L"Software\\RemoteDesk\\Host" : L"Software\\RemoteDesk\\Controller";
 }
 
-std::wstring LoadText(const wchar_t *path, const wchar_t *name)
+bool LoadEnabled(bool host, const wchar_t *name)
+{
+	DWORD value = 0;
+	DWORD size = sizeof(value);
+	const auto result = RegGetValueW(HKEY_CURRENT_USER, PreferencesPath(host), name,
+		RRF_RT_REG_DWORD, nullptr, &value, &size);
+	return result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND || (result == ERROR_SUCCESS && value == 1);
+}
+
+bool SaveEnabled(bool host, const wchar_t *name, bool enabled)
+{
+	const DWORD value = enabled ? 1 : 0;
+	return RegSetKeyValueW(HKEY_CURRENT_USER, PreferencesPath(host), name,
+		REG_DWORD, &value, sizeof(value)) == ERROR_SUCCESS;
+}
+
+std::wstring LoadText(const wchar_t *path, const wchar_t *name, const wchar_t *defaultValue = L"")
 {
 	wchar_t value[513]{};
 	DWORD bytes = sizeof(value);
-	if (RegGetValueW(HKEY_CURRENT_USER, path, name, RRF_RT_REG_SZ, nullptr, value, &bytes) != ERROR_SUCCESS)
-		return {};
-	return value;
+	const auto result = RegGetValueW(HKEY_CURRENT_USER, path, name, RRF_RT_REG_SZ, nullptr, value, &bytes);
+	if (result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND)
+		return defaultValue;
+	return result == ERROR_SUCCESS ? value : L"";
 }
 
 bool SaveText(HKEY key, const wchar_t *name, const std::wstring &value)
@@ -61,10 +102,10 @@ std::wstring RelayPresetPath(const RDRelayPreset &preset)
 	return std::wstring(L"Software\\RemoteDesk\\RelayPresets\\") + preset.m_id;
 }
 
-RDConnectionSettings LoadSettings(const wchar_t *path, bool transportEnabled)
+RDConnectionSettings LoadSettings(const wchar_t *path, bool transportEnabled, const wchar_t *defaultAddress = L"")
 {
 	RDConnectionSettings settings;
-	settings.m_address = LoadText(path, L"RelayAddress");
+	settings.m_address = LoadText(path, L"RelayAddress", defaultAddress);
 	settings.m_fingerprint = LoadText(path, L"TlsSha256");
 	settings.m_apiKey = LoadProtectedKey(path);
 	if (transportEnabled)
@@ -87,7 +128,7 @@ bool SaveSettings(const wchar_t *path, const RDConnectionSettings &settings, boo
 	// Clear the pin first so a partially saved address cannot inherit another server's pin.
 	bool saved = SaveText(key, L"TlsSha256", L"");
 	saved = saved && SaveText(key, L"RelayAddress", settings.m_address);
-	if (settings.m_apiKey.empty())
+	if (settings.m_apiKey.empty() || settings.m_apiKey == PublicBetaDefaultKey(settings))
 	{
 		const auto result = RegDeleteValueW(key, L"ApiKey");
 		saved = saved && (result == ERROR_SUCCESS || result == ERROR_FILE_NOT_FOUND);
@@ -137,7 +178,7 @@ const wchar_t *DefaultRelayFingerprint(std::wstring_view address)
 
 RDConnectionSettings LoadPreferences(bool host)
 {
-	auto settings = LoadSettings(PreferencesPath(host), !host);
+	auto settings = LoadSettings(PreferencesPath(host), !host, DEFAULT_RELAY_ADDRESS);
 	for (const auto &preset : RELAY_PRESETS)
 	{
 		if (settings.m_address != preset.m_address)
@@ -165,6 +206,8 @@ RDConnectionSettings LoadPreferences(bool host)
 		settings.m_fingerprint = overrideFingerprint;
 	if (settings.m_fingerprint.empty())
 		settings.m_fingerprint = DefaultRelayFingerprint(settings.m_address);
+	if (settings.m_apiKey.empty())
+		settings.m_apiKey = PublicBetaDefaultKey(settings);
 	return settings;
 }
 
@@ -175,18 +218,32 @@ bool SavePreferences(bool host, const RDConnectionSettings &settings)
 
 bool LoadRemoteExecutionAllowed()
 {
-	DWORD value = 0;
-	DWORD size = sizeof(value);
-	const auto result = RegGetValueW(HKEY_CURRENT_USER, PreferencesPath(true), REMOTE_EXECUTION_VALUE,
-		RRF_RT_REG_DWORD, nullptr, &value, &size);
-	return result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND || (result == ERROR_SUCCESS && value == 1);
+	return LoadEnabled(true, REMOTE_EXECUTION_VALUE);
 }
 
 bool SaveRemoteExecutionAllowed(bool allowed)
 {
-	const DWORD value = allowed ? 1 : 0;
-	return RegSetKeyValueW(HKEY_CURRENT_USER, PreferencesPath(true), REMOTE_EXECUTION_VALUE,
-		REG_DWORD, &value, sizeof(value)) == ERROR_SUCCESS;
+	return SaveEnabled(true, REMOTE_EXECUTION_VALUE, allowed);
+}
+
+bool LoadClipboardSharing()
+{
+	return LoadEnabled(true, CLIPBOARD_VALUE);
+}
+
+bool SaveClipboardSharing(bool enabled)
+{
+	return SaveEnabled(true, CLIPBOARD_VALUE, enabled);
+}
+
+bool LoadDirectAllowed(bool host)
+{
+	return LoadEnabled(host, DIRECT_VALUE);
+}
+
+bool SaveDirectAllowed(bool host, bool allowed)
+{
+	return SaveEnabled(host, DIRECT_VALUE, allowed);
 }
 
 RDConnectionSettings LoadCustomRelay(bool host)
@@ -207,6 +264,8 @@ RDConnectionSettings LoadRelayPreset(const RDRelayPreset &preset)
 	settings.m_address = preset.m_address;
 	if (settings.m_fingerprint.empty())
 		settings.m_fingerprint = preset.m_defaultFingerprint;
+	if (settings.m_apiKey.empty())
+		settings.m_apiKey = PublicBetaDefaultKey(settings);
 	return settings;
 }
 

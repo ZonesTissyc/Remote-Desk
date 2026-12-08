@@ -44,7 +44,7 @@ constexpr wchar_t APP_CLASS[] = L"RemoteDesk.Pairing";
 #endif // REMOTE_DESK_HOST
 
 constexpr int WINDOW_WIDTH = 610;
-constexpr int HOME_HEIGHT = IS_HOST ? 354 : 284;
+constexpr int HOME_HEIGHT = IS_HOST ? 354 : 320;
 constexpr int BASIC_SETTINGS_HEIGHT = 370;
 constexpr int SETTINGS_HEIGHT = IS_HOST ? 434 : 494;
 constexpr int FORM_X = 28;
@@ -69,7 +69,7 @@ constexpr int FOOTER_BUTTON_HEIGHT = 34;
 constexpr int SHARE_ACTION_Y = 184;
 constexpr int SHARE_ACTION_HEIGHT = 32;
 constexpr int COPY_WIDTH = 112;
-constexpr int PERMISSIONS_Y = 250;
+constexpr int PERMISSIONS_Y = IS_HOST ? 250 : 220;
 constexpr int PERMISSION_ROW_HEIGHT = 34;
 constexpr int PERMISSION_COLUMNS = 2;
 constexpr int PERMISSION_GAP = 16;
@@ -102,7 +102,9 @@ enum RDControlId
 	TestRelayButtonId,
 	SessionToolsButtonId,
 	TerminalButtonId,
-	AllowRemoteExecutionId
+	AllowRemoteExecutionId,
+	ShareClipboardId,
+	AllowDirectId
 };
 
 std::wstring Text(UINT id)
@@ -378,6 +380,8 @@ private:
 	void showSessionTools();
 	void openTerminal();
 	void updateRemoteExecution();
+	bool setClipboardSharing(bool enabled);
+	void updateDirectAllowed();
 	void announceRemoteExecution() const;
 	void pollAutomation();
 	void receiveCli(char action, std::string_view data);
@@ -428,6 +432,8 @@ private:
 	HWND m_sessionTools = nullptr;
 	HWND m_terminalButton = nullptr;
 	HWND m_remoteExecutionCheck = nullptr;
+	HWND m_clipboardCheck = nullptr;
+	HWND m_directCheck = nullptr;
 	HFONT m_editFont = nullptr;
 	HFONT m_codeFont = nullptr;
 	std::vector<HWND> m_permissions;
@@ -443,7 +449,8 @@ private:
 	DWORD m_clipboardSequence = 0;
 	bool m_listeningClipboard = false;
 	bool m_sessionReady = false;
-	bool m_clipboardEnabled = !IS_HOST;
+	bool m_clipboardEnabled = true;
+	bool m_allowDirect = true;
 	bool m_remoteClipboard = false;
 	bool m_receivingClipboard = false;
 	bool m_promptingForFile = false;
@@ -475,6 +482,7 @@ private:
 	std::unique_ptr<rd::RDScreenHost> m_sharer;
 	std::unique_ptr<rd::RDScreenViewer> m_viewer;
 	std::wstring m_viewerConnectionDetails;
+	bool m_directConnection = false;
 };
 
 int RDApplication::pixels(int value) const
@@ -578,6 +586,7 @@ bool RDApplication::createControls()
 			ACTION_WIDTH, SHARE_ACTION_HEIGHT);
 		m_remoteExecutionCheck = addPermission(AllowRemoteExecutionId, RID_ALLOW_REMOTE_EXECUTION,
 			m_allowRemoteExecution);
+		m_clipboardCheck = addPermission(ShareClipboardId, RID_SHARE_CLIPBOARD, m_clipboardEnabled);
 	}
 	else
 	{
@@ -593,6 +602,7 @@ bool RDApplication::createControls()
 				SendMessageW(m_transport, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Text(label).c_str()));
 		}
 	}
+	m_directCheck = addPermission(AllowDirectId, RID_ALLOW_DIRECT, m_allowDirect);
 	const int footerButtonY = HOME_HEIGHT - FOOTER_BUTTON_INSET;
 	m_advanced = addButton(AdvancedButtonId, RID_ADVANCED, FORM_X, footerButtonY, 112, FOOTER_BUTTON_HEIGHT);
 	m_back = addButton(BackButtonId, RID_BACK, ACTION_X - 91, footerButtonY, 80, FOOTER_BUTTON_HEIGHT);
@@ -600,8 +610,9 @@ bool RDApplication::createControls()
 	m_settingsButton = addButton(SettingsButtonId, RID_SETTINGS, ACTION_X, footerButtonY,
 		ACTION_WIDTH, FOOTER_BUTTON_HEIGHT);
 	if (!m_editFont || !m_codeFont || !m_code || !m_primary || !m_settingsButton || !m_address || !m_key || !m_save
-		|| !m_back || !m_fingerprint || !m_advanced || !m_relayPreset || !m_testRelay
-		|| (IS_HOST ? !m_copy || !m_sessionTools || !m_remoteExecutionCheck : !m_transport || !m_terminalButton))
+		|| !m_back || !m_fingerprint || !m_advanced || !m_relayPreset || !m_testRelay || !m_directCheck
+		|| (IS_HOST && (!m_copy || !m_sessionTools || !m_remoteExecutionCheck || !m_clipboardCheck))
+		|| (!IS_HOST && (!m_transport || !m_terminalButton)))
 		return false;
 	m_listeningClipboard = AddClipboardFormatListener(m_window) != FALSE;
 	openScreen(false);
@@ -873,7 +884,9 @@ void RDApplication::primaryAction()
 		}
 	}
 	m_sessionCode = code;
-	m_connection = std::make_unique<rd::RDConnection>(m_window, ++m_generation, m_settings);
+	m_allowDirect = rd::LoadDirectAllowed(IS_HOST);
+	SendMessageW(m_directCheck, BM_SETCHECK, m_allowDirect ? BST_CHECKED : BST_UNCHECKED, 0);
+	m_connection = std::make_unique<rd::RDConnection>(m_window, ++m_generation, m_settings, m_allowDirect);
 	if (IS_HOST)
 		m_connection->registerShare(invitation, listenAddress, port);
 	else
@@ -896,6 +909,7 @@ void RDApplication::stop()
 	m_peerDesktopDrop = false;
 	m_registeredFileDrop = false;
 	m_remoteActions = false;
+	m_directConnection = false;
 	if (!IS_HOST)
 		m_allowRemoteExecution = true;
 	m_cliReceivePath.clear();
@@ -903,7 +917,8 @@ void RDApplication::stop()
 	if (m_cliActionPending)
 		m_cli.send('F', "session_disconnected");
 	m_cliActionPending = false;
-	m_clipboardEnabled = !IS_HOST;
+	if (!IS_HOST)
+		m_clipboardEnabled = true;
 	m_remoteClipboard = false;
 	m_receivingClipboard = false;
 	m_clipboardBuffer.clear();
@@ -974,6 +989,9 @@ void RDApplication::receiveTransport(LPARAM lParam)
 		return;
 	switch (event->m_state)
 	{
+	case rd::RDTransportState::TryingDirect:
+		showFeedback(Text(RID_TRYING_DIRECT));
+		break;
 	case rd::RDTransportState::Registered:
 		m_sessionCode = event->m_value;
 		SetWindowTextW(m_code, FormatPairingCode(m_sessionCode).c_str());
@@ -984,8 +1002,11 @@ void RDApplication::receiveTransport(LPARAM lParam)
 	case rd::RDTransportState::ViewerReady:
 	{
 		const wchar_t *protocol = event->m_transport == rd::RDTransport::Kcp ? L"KCP (UDP)" : L"TCP";
-		m_viewerConnectionDetails = std::wstring(L"   |   ") + protocol + L"   |   "
-			+ Text(RID_VIEWER_RELAY) + L" " + m_settings.m_address;
+		m_directConnection = event->m_direct;
+		const auto route = Text(m_directConnection ? RID_VIEWER_DIRECT : RID_VIEWER_RELAY);
+		m_viewerConnectionDetails = L"   |   " + route + L" · " + protocol;
+		if (!m_directConnection)
+			m_viewerConnectionDetails += L"   |   " + m_settings.m_address;
 		m_viewer = std::make_unique<rd::RDScreenViewer>();
 		m_viewer->setSessionReceiver([this](std::wstring_view data) { postSession(data); });
 		const HRESULT result = m_viewer->open(m_window, m_instance, Text(RID_VIEWER_TITLE), event->m_value,
@@ -1004,7 +1025,8 @@ void RDApplication::receiveTransport(LPARAM lParam)
 					return generation == m_generation && canDropFile()
 						&& sendFile(path, rd::RDFileDestination::Desktop);
 				});
-			m_viewer->setFullscreenStatus(event->m_transport == rd::RDTransport::Kcp ? L"KCP" : L"TCP", [this] {
+			const auto shortProtocol = event->m_transport == rd::RDTransport::Kcp ? L"KCP" : L"TCP";
+			m_viewer->setFullscreenStatus(route + L" · " + shortProtocol, [this] {
 				return m_connection ? m_connection->relayLatencyMilliseconds() : 0;
 			});
 			showFeedback(Text(RID_OPENING));
@@ -1335,6 +1357,7 @@ std::string RDApplication::cliStatus() const
 		+ rd::JsonString(state) + ",\"canControl\":" + (m_sessionReady ? "true" : "false")
 		+ ",\"remoteActions\":" + (m_remoteActions ? "true" : "false")
 		+ ",\"remoteExecution\":" + (m_remoteActions && m_allowRemoteExecution ? "true" : "false")
+		+ ",\"route\":" + (m_active ? rd::JsonString(m_directConnection ? "direct" : "relay") : "null")
 		+ ",\"detail\":" + rd::JsonString(m_cliFailure) + "}";
 }
 
@@ -1467,6 +1490,39 @@ bool RDApplication::canShareClipboard() const
 	return m_sessionReady && m_clipboardEnabled && (IS_HOST || m_remoteClipboard);
 }
 
+bool RDApplication::setClipboardSharing(bool enabled)
+{
+	if (IS_HOST && !rd::SaveClipboardSharing(enabled))
+	{
+		SendMessageW(m_clipboardCheck, BM_SETCHECK, m_clipboardEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
+		showFeedback(Text(RID_CONFIG_SAVE_FAILED), true);
+		return false;
+	}
+	m_clipboardEnabled = enabled;
+	m_receivingClipboard = false;
+	m_clipboardBuffer.clear();
+	m_clipboardSequence = GetClipboardSequenceNumber();
+	if (IS_HOST)
+	{
+		SendMessageW(m_clipboardCheck, BM_SETCHECK, enabled ? BST_CHECKED : BST_UNCHECKED, 0);
+		if (m_sessionReady)
+			sendSession(enabled ? L"CLIP 1" : L"CLIP 0");
+	}
+	return true;
+}
+
+void RDApplication::updateDirectAllowed()
+{
+	const bool enabled = SendMessageW(m_directCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
+	if (rd::SaveDirectAllowed(IS_HOST, enabled))
+	{
+		m_allowDirect = enabled;
+		return;
+	}
+	SendMessageW(m_directCheck, BM_SETCHECK, m_allowDirect ? BST_CHECKED : BST_UNCHECKED, 0);
+	showFeedback(Text(RID_CONFIG_SAVE_FAILED), true);
+}
+
 void RDApplication::updateClipboard()
 {
 	const auto sequence = GetClipboardSequenceNumber();
@@ -1532,7 +1588,6 @@ void RDApplication::receiveSession(const RDSessionEvent &event)
 	{
 		++m_sessionPeer;
 		m_sessionReady = false;
-		m_clipboardEnabled = false;
 		m_receivingClipboard = false;
 		m_clipboardBuffer.clear();
 		resetTerminal();
@@ -1544,6 +1599,8 @@ void RDApplication::receiveSession(const RDSessionEvent &event)
 	if ((IS_HOST && data == L"HELLO") || (!IS_HOST && data == L"AVAILABLE"))
 	{
 		const bool first = !m_sessionReady;
+		if (first)
+			m_clipboardSequence = GetClipboardSequenceNumber();
 		m_sessionReady = true;
 		if (IS_HOST)
 		{
@@ -1732,13 +1789,8 @@ void RDApplication::showSessionTools()
 		return;
 	if (choice == 101)
 	{
-		m_clipboardEnabled = !m_clipboardEnabled;
-		m_receivingClipboard = false;
-		m_clipboardBuffer.clear();
-		m_clipboardSequence = GetClipboardSequenceNumber();
-		if (IS_HOST)
-			sendSession(m_clipboardEnabled ? L"CLIP 1" : L"CLIP 0");
-		showFeedback(Text(canShareClipboard() ? RID_CLIPBOARD_ON : RID_CLIPBOARD_OFF));
+		if (setClipboardSharing(!m_clipboardEnabled))
+			showFeedback(Text(canShareClipboard() ? RID_CLIPBOARD_ON : RID_CLIPBOARD_OFF));
 	}
 	else if (choice == 100 && busy)
 	{
@@ -1846,6 +1898,7 @@ void RDApplication::updateButtons()
 		ShowWindow(m_copy, m_active && !m_settingsOpen ? SW_SHOW : SW_HIDE);
 	for (HWND permission : m_permissions)
 		ShowWindow(permission, m_settingsOpen ? SW_HIDE : SW_SHOW);
+	EnableWindow(m_directCheck, !m_connection);
 	if (m_sessionTools)
 		ShowWindow(m_sessionTools, m_sessionReady && m_active && !m_settingsOpen ? SW_SHOW : SW_HIDE);
 	if (m_terminalButton)
@@ -1900,6 +1953,11 @@ void RDApplication::command(WPARAM wParam)
 	case SessionToolsButtonId: showSessionTools(); break;
 	case TerminalButtonId: openTerminal(); break;
 	case AllowRemoteExecutionId: updateRemoteExecution(); break;
+	case ShareClipboardId:
+		if (m_clipboardCheck)
+			setClipboardSharing(SendMessageW(m_clipboardCheck, BM_GETCHECK, 0, 0) == BST_CHECKED);
+		break;
+	case AllowDirectId: updateDirectAllowed(); break;
 	default: break;
 	}
 }
@@ -2187,7 +2245,11 @@ int RDApplication::run(HINSTANCE instance, int showCommand, const std::wstring &
 {
 	m_instance = instance;
 	if (IS_HOST)
+	{
 		m_allowRemoteExecution = rd::LoadRemoteExecutionAllowed();
+		m_clipboardEnabled = rd::LoadClipboardSharing();
+	}
+	m_allowDirect = rd::LoadDirectAllowed(IS_HOST);
 	m_headless = !session.empty();
 	if (m_headless)
 	{

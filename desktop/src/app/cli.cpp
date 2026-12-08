@@ -304,14 +304,22 @@ const char *TransportName(RDTransportPreference value)
 
 int Configure(const std::vector<std::wstring> &args)
 {
+	if (args.size() == 2 && args[0] == L"direct" && (args[1] == L"on" || args[1] == L"off"))
+	{
+		if (!SaveDirectAllowed(false, args[1] == L"on"))
+			return ReportError("config_save_failed");
+		WriteCli(false, "{\"saved\":true}\n");
+		return 0;
+	}
 	if (args.empty() || (args[0] != L"set" && args[0] != L"show"))
-		return ReportError("usage: config show | config set --relay HOST:PORT --key-stdin"
+		return ReportError("usage: config show | config direct on|off | config set --relay HOST:PORT --key-stdin"
 			" [--fingerprint SHA256] [--transport auto|tcp|kcp]");
 	auto settings = LoadPreferences(false);
 	if (args[0] == L"show" && args.size() == 1)
 	{
 		WriteCli(false, "{\"relay\":" + JsonString(ToUtf8(settings.m_address)) + ",\"fingerprint\":"
 			+ JsonString(ToUtf8(settings.m_fingerprint)) + ",\"transport\":" + JsonString(TransportName(settings.m_transport))
+			+ ",\"allowDirect\":" + (LoadDirectAllowed(false) ? "true" : "false")
 			+ ",\"hasApiKey\":" + (settings.m_apiKey.empty() ? "false" : "true") + "}\n");
 		return 0;
 	}
@@ -644,7 +652,7 @@ int RunCli(const std::vector<std::wstring> &args)
 	if (args.empty() || args[0] == L"help" || args[0] == L"--help")
 	{
 		WriteCli(false, "RemoteDesk commands:\n"
-			"  config show | config test | config set --relay HOST:PORT --key-stdin"
+			"  config show | config test | config direct on|off | config set --relay HOST:PORT --key-stdin"
 			" [--fingerprint SHA256] [--transport auto|tcp|kcp]\n"
 			"  connect PAIRING_CODE | status SESSION | disconnect SESSION\n"
 			"  display SESSION | click SESSION X Y\n"

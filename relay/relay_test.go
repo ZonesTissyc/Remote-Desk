@@ -82,6 +82,9 @@ func TestTwoViewersAndRevocation(t *testing.T) {
 	invitation := base64.RawURLEncoding.EncodeToString([]byte("<E>test</E>"))
 	owner.send(fmt.Sprintf("RD1 REGISTER %s %s %s\n", token, host, invitation))
 	code := owner.line("OK ")
+	fallback := dialTestPeer(t, address)
+	fallback.send(fmt.Sprintf("RD1 JOIN %s %s DIRECT\n", anotherToken, code))
+	fallback.line("ERR direct")
 	outsider := dialTestPeer(t, address)
 	outsider.send(fmt.Sprintf("RD1 JOIN invalid-key %s\n", code))
 	outsider.line("ERR key")
@@ -159,6 +162,104 @@ func TestTwoViewersAndRevocation(t *testing.T) {
 			t.Fatal("closed tunnels were not recorded")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestDirectSessionCoordinatesAndRevokes(t *testing.T) {
+	for _, match := range []struct{ name, registration, join, response string }{
+		{"IPv4", "DIRECT 192.168.20.3", "DIRECT", "192.168.20.3:31000 -"},
+		{"dual stack", "DIRECT2 192.168.20.3 fd00::3,2001:db8::3", "DIRECT2", "[fd00::3]:31000,192.168.20.3:31000,[2001:db8::3]:31000"},
+		{"new viewer", "DIRECT 192.168.20.3", "DIRECT2", "192.168.20.3:31000"},
+		{"old viewer", "DIRECT2 192.168.20.3 fd00::3", "DIRECT", "192.168.20.3:31000 -"},
+		{"IPv4 only with new viewer", "DIRECT2 192.168.20.3 -", "DIRECT2", "192.168.20.3:31000"},
+	} {
+		t.Run(match.name, func(t *testing.T) {
+			checkDirectSession(t, match.registration, match.join, match.response)
+		})
+	}
+}
+
+func checkDirectSession(t *testing.T, registration, join, candidates string) {
+	t.Helper()
+	db, err := openStore(filepath.Join(t.TempDir(), "direct.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.db.Close() })
+	_, hostKey, err := db.newKey("Host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, viewerKey, err := db.newKey("Viewer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gateway := newRelay(db)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	go gateway.serve(listener)
+	address := listener.Addr().String()
+	pin := strings.Repeat("a", 64)
+	host := dialTestPeer(t, address)
+	host.send(fmt.Sprintf("RD1 REGISTER %s aG9zdA aW52aXRl KCP %s %s\n", hostKey, registration, pin))
+	code := host.line("OK ")
+	viewer := dialTestPeer(t, address)
+	viewer.send(fmt.Sprintf("RD1 JOIN %s %s %s\n", viewerKey, code, join))
+	offer := strings.Fields(host.line("OFFER "))
+	if len(offer) != 3 || offer[1] != "DIRECT" || offer[2] == offer[0] {
+		t.Fatalf("unexpected direct offer: %v", offer)
+	}
+	wrong := dialTestPeer(t, address)
+	wrong.send("RD1 ATTACH " + offer[0] + "\n")
+	wrong.line("ERR transport")
+	guard := dialTestPeer(t, address)
+	guard.send("RD1 ATTACH " + offer[0] + " DIRECT 31000\n")
+	guard.line("OK")
+	if got := viewer.line(join + " "); got != "aW52aXRl "+candidates+" "+pin+" "+offer[2] {
+		t.Fatalf("unexpected direct response: %s", got)
+	}
+	viewer.send("READY\n")
+	if err := gateway.revoke(key.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, peer := range []testPeer{viewer, guard} {
+		if _, err := peer.reader.ReadByte(); err != io.EOF {
+			t.Fatalf("revocation did not close direct coordination: %v", err)
+		}
+	}
+}
+
+func TestDirectIPv6Addresses(t *testing.T) {
+	for _, address := range []string{"::1", "::", "fe80::1", "fe80::1%3", "ff02::1", "::ffff:192.168.31.160",
+		"fd00::1,fd00::2,fd00::3", "fd00::1,"} {
+		if _, ok := parseDirectIPv6(address); ok {
+			t.Errorf("accepted invalid candidate list %q", address)
+		}
+	}
+	if got, ok := parseDirectIPv6("FD00:0::1,fd00::1"); !ok || len(got) != 1 || got[0] != "fd00::1" {
+		t.Fatalf("unexpected canonical candidates: %v, %t", got, ok)
+	}
+}
+
+func TestDirectOfferObservedAddress(t *testing.T) {
+	connection := tunnel{port: "31000", share: &share{invitation: "invite", directIP: "192.168.20.3",
+		directIPv6: []string{"fd00::3", "2001:db8::3"}, dualStack: true, directPin: "fingerprint"}}
+	for _, match := range []struct {
+		address    string
+		dualStack  bool
+		candidates string
+	}{
+		{"2001:db8::4", true, "DIRECT2 invite [fd00::3]:31000,192.168.20.3:31000,[2001:db8::3]:31000,[2001:db8::4]:31000"},
+		{"2001:db8::3", true, "DIRECT2 invite [fd00::3]:31000,192.168.20.3:31000,[2001:db8::3]:31000"},
+		{"198.51.100.3", true, "DIRECT2 invite [fd00::3]:31000,192.168.20.3:31000,[2001:db8::3]:31000,198.51.100.3:31000"},
+		{"2001:db8::4", false, "DIRECT invite 192.168.20.3:31000 -"},
+	} {
+		if got := connection.directOffer("ticket", match.address, match.dualStack); got != match.candidates+" fingerprint ticket" {
+			t.Errorf("unexpected offer with observed address %s: %s", match.address, got)
+		}
 	}
 }
 

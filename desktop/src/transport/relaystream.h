@@ -9,6 +9,7 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <security.h>
+#include <wincrypt.h>
 
 #include <atomic>
 #include <memory>
@@ -37,17 +38,37 @@ public:
 	~RDSocket();
 	bool connectTo(const std::wstring &host, unsigned short port, DWORD timeout = 5000);
 	bool listenLocal(unsigned short &port);
-	bool acceptOne(const std::atomic<bool> &cancelled, RDSocket &peer) const;
+	bool listenDirect(unsigned short &port);
+	bool acceptOne(const std::atomic<bool> &cancelled, RDSocket &peer, int intervals = 40) const;
 	bool write(const char *data, int count) const;
 	int read(char *buffer, int count) const;
 	unsigned long relayLatencyMilliseconds() const;
 	void setReadTimeout(DWORD milliseconds) const;
 	void cancel() const;
+	void close();
 
 private:
 	RDSocket(const RDSocket &) = delete;
 	RDSocket &operator=(const RDSocket &) = delete;
+	bool listen(unsigned long ip, unsigned short &port);
 	SOCKET m_socket = INVALID_SOCKET;
+};
+
+class RDDirectIdentity
+{
+public:
+	RDDirectIdentity() = default;
+	~RDDirectIdentity();
+	bool create();
+	PCCERT_CONTEXT certificate() const;
+	std::wstring fingerprint() const;
+
+private:
+	RDDirectIdentity(const RDDirectIdentity &) = delete;
+	RDDirectIdentity &operator=(const RDDirectIdentity &) = delete;
+	PCCERT_CONTEXT m_certificate = nullptr;
+	HCRYPTPROV m_provider = 0;
+	std::wstring m_container;
 };
 
 class RDTlsStream
@@ -56,6 +77,8 @@ public:
 	explicit RDTlsStream(RDTransport transport = RDTransport::Tcp);
 	~RDTlsStream();
 	bool connectTo(const std::wstring &address, const std::wstring &pin, std::wstring &error, DWORD timeout = 0);
+	bool acceptTcp(const RDSocket &listener, const std::atomic<bool> &cancelled);
+	bool authenticateDirect(const RDDirectIdentity &identity);
 	static std::wstring ReadPeerFingerprint(const std::wstring &address, RDTransport transport);
 	bool write(const char *data, int count);
 	bool writeLine(const std::string &line);
@@ -73,7 +96,8 @@ private:
 	RDTlsStream(const RDTlsStream &) = delete;
 	RDTlsStream &operator=(const RDTlsStream &) = delete;
 	bool connectTransport(const std::wstring &address, std::wstring &host, DWORD timeout = 0);
-	SECURITY_STATUS handshake(const std::wstring &host, bool pinned);
+	SECURITY_STATUS handshake(const std::wstring &host, bool pinned, DWORD timeout = 0);
+	SECURITY_STATUS exchangeHandshake(const std::wstring &host, bool server, DWORD timeout);
 	bool readPeerDigest(BYTE *digest, DWORD size);
 	bool verifyPin(const std::wstring &pin);
 	bool readEncrypted();

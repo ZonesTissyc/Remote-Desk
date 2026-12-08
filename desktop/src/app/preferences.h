@@ -21,9 +21,12 @@ struct RDRelayPreset
 	const wchar_t *m_defaultFingerprint = L"";
 };
 
+inline constexpr RDRelayPreset WUHAN_RELAY_PRESET{L"Wuhan", L"8.148.72.117:18000",
+	L"201AC2F0B7402A6B69F63ED1AAA59BB02D1B35B5FDFCCD26F033239266774D3D"};
+
 inline constexpr std::array<RDRelayPreset, 2> RELAY_PRESETS{{
 	{L"Pve", L"192.168.31.150:18443"},
-	{L"Wuhan", L"8.148.72.117:18000", L"201AC2F0B7402A6B69F63ED1AAA59BB02D1B35B5FDFCCD26F033239266774D3D"}
+	WUHAN_RELAY_PRESET
 }};
 
 const wchar_t *DefaultRelayFingerprint(std::wstring_view address);
@@ -31,6 +34,10 @@ RDConnectionSettings LoadPreferences(bool host);
 bool SavePreferences(bool host, const RDConnectionSettings &settings);
 bool LoadRemoteExecutionAllowed();
 bool SaveRemoteExecutionAllowed(bool allowed);
+bool LoadClipboardSharing();
+bool SaveClipboardSharing(bool enabled);
+bool LoadDirectAllowed(bool host);
+bool SaveDirectAllowed(bool host, bool allowed);
 RDConnectionSettings LoadCustomRelay(bool host);
 bool SaveCustomRelay(bool host, const RDConnectionSettings &settings);
 RDConnectionSettings LoadRelayPreset(const RDRelayPreset &preset);

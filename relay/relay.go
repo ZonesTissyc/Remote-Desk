@@ -11,6 +11,8 @@ import (
 	"log"
 	"math/big"
 	"net"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -66,6 +68,10 @@ type share struct {
 	startedAt  string
 	control    *endpoint
 	kcp        bool
+	directIP   string
+	directIPv6 []string
+	dualStack  bool
+	directPin  string
 	writeMu    sync.Mutex
 	tunnels    map[string]*tunnel
 	files      map[string]*fileStream
@@ -81,6 +87,8 @@ type tunnel struct {
 	attached  chan struct{}
 	startedAt string
 	reason    string
+	direct    bool
+	port      string
 	toHost    atomic.Int64
 	toViewer  atomic.Int64
 }
@@ -137,13 +145,21 @@ func (r *relay) handle(peer *endpoint) {
 	}
 	switch {
 	case !peer.kcp && fields[1] == "REGISTER" && (len(fields) == 5 || len(fields) == 6 && fields[5] == "KCP"):
-		r.register(peer, fields[2], fields[3], fields[4], len(fields) == 6)
+		r.register(peer, fields[2], fields[3], fields[4], len(fields) == 6, "", "", "")
+	case !peer.kcp && fields[1] == "REGISTER" && len(fields) == 9 && fields[5] == "KCP" && fields[6] == "DIRECT":
+		r.register(peer, fields[2], fields[3], fields[4], true, fields[7], "", fields[8])
+	case !peer.kcp && fields[1] == "REGISTER" && len(fields) == 10 && fields[5] == "KCP" && fields[6] == "DIRECT2":
+		r.register(peer, fields[2], fields[3], fields[4], true, fields[7], fields[8], fields[9])
 	case fields[1] == "JOIN" && (len(fields) == 4 || !peer.kcp && len(fields) == 5 && fields[4] == "AUTO"):
-		r.join(peer, fields[2], fields[3], len(fields) == 5, false)
+		r.join(peer, fields[2], fields[3], len(fields) == 5, false, "")
+	case !peer.kcp && fields[1] == "JOIN" && len(fields) == 5 && (fields[4] == "DIRECT" || fields[4] == "DIRECT2"):
+		r.join(peer, fields[2], fields[3], false, false, fields[4])
 	case peer.kcp && fields[1] == "JOIN" && len(fields) == 5 && fields[4] == "KCP":
-		r.join(peer, fields[2], fields[3], false, true)
+		r.join(peer, fields[2], fields[3], false, true, "")
 	case fields[1] == "ATTACH" && len(fields) == 3:
-		transferred = r.attach(peer, fields[2])
+		transferred = r.attach(peer, fields[2], "")
+	case !peer.kcp && fields[1] == "ATTACH" && len(fields) == 5 && fields[3] == "DIRECT":
+		transferred = r.attach(peer, fields[2], fields[4])
 	case !peer.kcp && fields[1] == "FILE" && len(fields) == 6:
 		transferred = r.attachFile(peer, fields[2], fields[3], fields[4], fields[5])
 	default:
@@ -151,11 +167,21 @@ func (r *relay) handle(peer *endpoint) {
 	}
 }
 
-func (r *relay) register(peer *endpoint, key, hostField, invitationField string, kcp bool) {
+func (r *relay) register(peer *endpoint, key, hostField, invitationField string, kcp bool, directIP, ipv6Field, directPin string) {
 	host, hostErr := base64.RawURLEncoding.DecodeString(hostField)
 	invite, inviteErr := base64.RawURLEncoding.DecodeString(invitationField)
 	if hostErr != nil || inviteErr != nil || len(host) < 1 || len(host) > 128 ||
 		!utf8.Valid(host) || len(invite) == 0 || !utf8.Valid(invite) {
+		peer.write("ERR protocol")
+		return
+	}
+	if directPin != "" && (directAddress(directIP) == "" || len(directPin) != 64 ||
+		strings.ContainsFunc(directPin, func(ch rune) bool { return !strings.ContainsRune("0123456789abcdefABCDEF", ch) })) {
+		peer.write("ERR protocol")
+		return
+	}
+	ipv6, valid := parseDirectIPv6(ipv6Field)
+	if !valid {
 		peer.write("ERR protocol")
 		return
 	}
@@ -165,7 +191,8 @@ func (r *relay) register(peer *endpoint, key, hostField, invitationField string,
 		return
 	}
 	registered := &share{id: id, host: string(host), invitation: invitationField, startedAt: timestamp(),
-		control: peer, kcp: kcp, tunnels: make(map[string]*tunnel)}
+		control: peer, kcp: kcp, directIP: directAddress(directIP), directIPv6: ipv6, dualStack: ipv6Field != "",
+		directPin: directPin, tunnels: make(map[string]*tunnel)}
 	registered.writeMu.Lock()
 	r.mu.Lock()
 	registered.keyID, err = r.store.authenticate(key)
@@ -217,11 +244,20 @@ func reportAuthError(peer *endpoint, err error) {
 	peer.write("ERR key")
 }
 
-func (r *relay) join(peer *endpoint, key, code string, negotiate, preferKCP bool) {
+func (r *relay) join(peer *endpoint, key, code string, negotiate, preferKCP bool, directMode string) {
+	direct := directMode != ""
 	token, err := randomToken(24)
 	if err != nil {
 		peer.write("ERR unavailable")
 		return
+	}
+	var ticket string
+	if direct {
+		ticket, err = randomToken(24)
+		if err != nil {
+			peer.write("ERR unavailable")
+			return
+		}
 	}
 	id, err := randomToken(12)
 	if err != nil {
@@ -252,6 +288,11 @@ func (r *relay) join(peer *endpoint, key, code string, negotiate, preferKCP bool
 		peer.write("ERR full")
 		return
 	}
+	if direct && registered.directPin == "" {
+		r.mu.Unlock()
+		peer.write("ERR direct")
+		return
+	}
 	if peer.kcp && !registered.kcp {
 		r.mu.Unlock()
 		peer.write("ERR transport")
@@ -276,14 +317,16 @@ func (r *relay) join(peer *endpoint, key, code string, negotiate, preferKCP bool
 		}
 	}
 	current := &tunnel{id: id, token: token, share: registered, viewer: peer, viewerKey: keyID,
-		attached: make(chan struct{}), startedAt: timestamp()}
+		attached: make(chan struct{}), startedAt: timestamp(), direct: direct}
 	r.offers[token], registered.tunnels[id] = current, current
 	r.mu.Unlock()
 	defer r.finishTunnel(current)
 
 	registered.writeMu.Lock()
 	offer := "OFFER " + token
-	if peer.kcp {
+	if direct {
+		offer += " DIRECT " + ticket
+	} else if peer.kcp {
 		offer += " KCP"
 	}
 	err = registered.control.write(offer)
@@ -293,7 +336,11 @@ func (r *relay) join(peer *endpoint, key, code string, negotiate, preferKCP bool
 		r.stopShare(registered, "host_offline")
 		return
 	}
-	timer := time.NewTimer(12 * time.Second)
+	attachTimeout := 12 * time.Second
+	if direct {
+		attachTimeout = 3 * time.Second
+	}
+	timer := time.NewTimer(attachTimeout)
 	defer timer.Stop()
 	select {
 	case <-current.attached:
@@ -305,6 +352,10 @@ func (r *relay) join(peer *endpoint, key, code string, negotiate, preferKCP bool
 	host, reason := current.host, current.reason
 	r.mu.Unlock()
 	if host == nil || reason != "" {
+		return
+	}
+	if direct {
+		current.coordinateDirect(ticket, directMode == "DIRECT2")
 		return
 	}
 	if peer.write("OK "+registered.invitation) != nil {
@@ -332,17 +383,26 @@ func (r *relay) allowAttempt(ip string) bool {
 	return true
 }
 
-func (r *relay) attach(peer *endpoint, token string) bool {
+func (r *relay) attach(peer *endpoint, token, port string) bool {
 	r.mu.Lock()
 	current := r.offers[token]
-	if current != nil && current.viewer.kcp != peer.kcp {
+	if current != nil && (current.viewer.kcp != peer.kcp || current.direct != (port != "")) {
 		r.mu.Unlock()
 		peer.write("ERR transport")
 		return false
 	}
+	if port != "" {
+		number, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || number == 0 {
+			r.mu.Unlock()
+			peer.write("ERR protocol")
+			return false
+		}
+	}
 	delete(r.offers, token)
 	if current != nil {
 		current.host = peer
+		current.port = port
 	}
 	r.mu.Unlock()
 	if current == nil {
@@ -358,6 +418,95 @@ func (r *relay) attach(peer *endpoint, token string) bool {
 	}
 	close(current.attached)
 	return true
+}
+
+func directAddress(value string) string {
+	ip := net.ParseIP(value).To4()
+	if ip == nil || !ip.IsGlobalUnicast() {
+		return ""
+	}
+	return ip.String()
+}
+
+func parseDirectIPv6(field string) ([]string, bool) {
+	if field == "" || field == "-" {
+		return nil, true
+	}
+	addresses := strings.Split(field, ",")
+	if len(addresses) > 2 {
+		return nil, false
+	}
+	var candidates []string
+	for _, value := range addresses {
+		address := directIPv6Address(value)
+		if address == "" {
+			return nil, false
+		}
+		if len(candidates) == 0 || address != candidates[0] {
+			candidates = append(candidates, address)
+		}
+	}
+	return candidates, true
+}
+
+func directIPv6Address(value string) string {
+	ip := net.ParseIP(value)
+	if ip == nil || ip.To4() != nil || !(ip[0]&0xe0 == 0x20 || ip.IsPrivate()) {
+		return ""
+	}
+	return ip.String()
+}
+
+func (t *tunnel) directOffer(ticket, observed string, dualStack bool) string {
+	ipv4 := []string{t.share.directIP}
+	if address := directAddress(observed); address != "" && address != ipv4[0] {
+		ipv4 = append(ipv4, address)
+	}
+	suffix := " " + t.share.directPin + " " + ticket
+	if !dualStack {
+		public := "-"
+		if len(ipv4) > 1 {
+			public = net.JoinHostPort(ipv4[1], t.port)
+		}
+		return "DIRECT " + t.share.invitation + " " + net.JoinHostPort(ipv4[0], t.port) + " " + public + suffix
+	}
+	ipv6 := t.share.directIPv6
+	if address := directIPv6Address(observed); t.share.dualStack && address != "" && !slices.Contains(ipv6, address) {
+		ipv6 = append(slices.Clone(ipv6), address)
+	}
+	var candidates []string
+	for index := 0; index < max(len(ipv4), len(ipv6)); index++ {
+		if index < len(ipv6) {
+			candidates = append(candidates, net.JoinHostPort(ipv6[index], t.port))
+		}
+		if index < len(ipv4) {
+			candidates = append(candidates, net.JoinHostPort(ipv4[index], t.port))
+		}
+	}
+	return "DIRECT2 " + t.share.invitation + " " + strings.Join(candidates, ",") + suffix
+}
+
+func (t *tunnel) coordinateDirect(ticket string, dualStack bool) {
+	observed, _, _ := net.SplitHostPort(t.share.control.RemoteAddr().String())
+	if t.viewer.write(t.directOffer(ticket, observed, dualStack)) != nil {
+		return
+	}
+	t.viewer.SetReadDeadline(time.Now().Add(6 * time.Second))
+	line, err := t.viewer.reader.ReadSlice('\n')
+	if err != nil || string(line) != "READY\n" {
+		return
+	}
+	t.viewer.SetReadDeadline(time.Time{})
+	// The sockets only carry the session lifetime. The desktop stream goes directly between peers.
+	done := make(chan struct{})
+	go func() {
+		t.host.reader.ReadByte()
+		t.viewer.abort()
+		close(done)
+	}()
+	t.viewer.reader.ReadByte()
+	t.host.abort()
+	<-done
 }
 
 type meteredWriter struct {

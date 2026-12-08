@@ -39,7 +39,7 @@ function(add_remote_desk target)
         UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN SECURITY_WIN32 WINVER=0x0601 _WIN32_WINNT=0x0601
     )
     target_link_libraries(${target} PRIVATE
-        gdiplus comctl32 comdlg32 dwmapi ole32 oleaut32 shell32 ws2_32 secur32 crypt32 advapi32 bcrypt kcp
+        gdiplus comctl32 comdlg32 dwmapi ole32 oleaut32 shell32 ws2_32 iphlpapi secur32 crypt32 advapi32 bcrypt kcp
     )
 
     if(MSVC)
@@ -54,3 +54,13 @@ endfunction()
 add_remote_desk(RemoteDesk)
 add_remote_desk(RemoteDeskHost)
 target_compile_definitions(RemoteDeskHost PRIVATE REMOTE_DESK_HOST)
+
+add_remote_desk(RemoteDeskPublicBeta)
+add_remote_desk(RemoteDeskHostPublicBeta)
+set_target_properties(RemoteDeskPublicBeta PROPERTIES EXCLUDE_FROM_ALL TRUE OUTPUT_NAME "RemoteDesk-公测")
+set_target_properties(RemoteDeskHostPublicBeta PROPERTIES EXCLUDE_FROM_ALL TRUE OUTPUT_NAME "RemoteDeskHost-公测")
+target_compile_definitions(RemoteDeskPublicBeta PRIVATE REMOTE_DESK_PUBLIC_BETA)
+target_compile_definitions(RemoteDeskHostPublicBeta PRIVATE REMOTE_DESK_PUBLIC_BETA REMOTE_DESK_HOST)
+foreach(target RemoteDeskPublicBeta RemoteDeskHostPublicBeta)
+    target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+endforeach()
