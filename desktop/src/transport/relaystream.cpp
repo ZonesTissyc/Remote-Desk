@@ -166,6 +166,23 @@ bool RDSocket::listenLocal(unsigned short &port)
 
 bool RDSocket::listenDirect(unsigned short &port)
 {
+	m_socket = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
+	if (m_socket != INVALID_SOCKET)
+	{
+		const DWORD ipv6Only = 0;
+		sockaddr_in6 address{};
+		address.sin6_family = AF_INET6;
+		int size = sizeof(address);
+		auto *endpoint = reinterpret_cast<sockaddr *>(&address);
+		if (setsockopt(m_socket, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char *>(&ipv6Only),
+			sizeof(ipv6Only)) == 0 && bind(m_socket, endpoint, size) == 0 && ::listen(m_socket, 1) == 0
+			&& getsockname(m_socket, endpoint, &size) == 0)
+		{
+			port = ntohs(address.sin6_port);
+			return true;
+		}
+		close();
+	}
 	return listen(INADDR_ANY, port);
 }
 

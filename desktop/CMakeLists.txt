@@ -39,7 +39,7 @@ function(add_remote_desk target)
         UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN SECURITY_WIN32 WINVER=0x0601 _WIN32_WINNT=0x0601
     )
     target_link_libraries(${target} PRIVATE
-        gdiplus comctl32 comdlg32 dwmapi ole32 oleaut32 shell32 ws2_32 secur32 crypt32 advapi32 bcrypt kcp
+        gdiplus comctl32 comdlg32 dwmapi ole32 oleaut32 shell32 ws2_32 iphlpapi secur32 crypt32 advapi32 bcrypt kcp
     )
 
     if(MSVC)

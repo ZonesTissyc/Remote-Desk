@@ -166,6 +166,21 @@ func TestTwoViewersAndRevocation(t *testing.T) {
 }
 
 func TestDirectSessionCoordinatesAndRevokes(t *testing.T) {
+	for _, match := range []struct{ name, registration, join, response string }{
+		{"IPv4", "DIRECT 192.168.20.3", "DIRECT", "192.168.20.3:31000 -"},
+		{"dual stack", "DIRECT2 192.168.20.3 fd00::3,2001:db8::3", "DIRECT2", "[fd00::3]:31000,192.168.20.3:31000,[2001:db8::3]:31000"},
+		{"new viewer", "DIRECT 192.168.20.3", "DIRECT2", "192.168.20.3:31000"},
+		{"old viewer", "DIRECT2 192.168.20.3 fd00::3", "DIRECT", "192.168.20.3:31000 -"},
+		{"IPv4 only with new viewer", "DIRECT2 192.168.20.3 -", "DIRECT2", "192.168.20.3:31000"},
+	} {
+		t.Run(match.name, func(t *testing.T) {
+			checkDirectSession(t, match.registration, match.join, match.response)
+		})
+	}
+}
+
+func checkDirectSession(t *testing.T, registration, join, candidates string) {
+	t.Helper()
 	db, err := openStore(filepath.Join(t.TempDir(), "direct.sqlite"))
 	if err != nil {
 		t.Fatal(err)
@@ -189,10 +204,10 @@ func TestDirectSessionCoordinatesAndRevokes(t *testing.T) {
 	address := listener.Addr().String()
 	pin := strings.Repeat("a", 64)
 	host := dialTestPeer(t, address)
-	host.send(fmt.Sprintf("RD1 REGISTER %s aG9zdA aW52aXRl KCP DIRECT 192.168.20.3 %s\n", hostKey, pin))
+	host.send(fmt.Sprintf("RD1 REGISTER %s aG9zdA aW52aXRl KCP %s %s\n", hostKey, registration, pin))
 	code := host.line("OK ")
 	viewer := dialTestPeer(t, address)
-	viewer.send(fmt.Sprintf("RD1 JOIN %s %s DIRECT\n", viewerKey, code))
+	viewer.send(fmt.Sprintf("RD1 JOIN %s %s %s\n", viewerKey, code, join))
 	offer := strings.Fields(host.line("OFFER "))
 	if len(offer) != 3 || offer[1] != "DIRECT" || offer[2] == offer[0] {
 		t.Fatalf("unexpected direct offer: %v", offer)
@@ -203,7 +218,7 @@ func TestDirectSessionCoordinatesAndRevokes(t *testing.T) {
 	guard := dialTestPeer(t, address)
 	guard.send("RD1 ATTACH " + offer[0] + " DIRECT 31000\n")
 	guard.line("OK")
-	if got := viewer.line("DIRECT "); got != "aW52aXRl 192.168.20.3:31000 - "+pin+" "+offer[2] {
+	if got := viewer.line(join + " "); got != "aW52aXRl "+candidates+" "+pin+" "+offer[2] {
 		t.Fatalf("unexpected direct response: %s", got)
 	}
 	viewer.send("READY\n")
@@ -213,6 +228,37 @@ func TestDirectSessionCoordinatesAndRevokes(t *testing.T) {
 	for _, peer := range []testPeer{viewer, guard} {
 		if _, err := peer.reader.ReadByte(); err != io.EOF {
 			t.Fatalf("revocation did not close direct coordination: %v", err)
+		}
+	}
+}
+
+func TestDirectIPv6Addresses(t *testing.T) {
+	for _, address := range []string{"::1", "::", "fe80::1", "fe80::1%3", "ff02::1", "::ffff:192.168.31.160",
+		"fd00::1,fd00::2,fd00::3", "fd00::1,"} {
+		if _, ok := parseDirectIPv6(address); ok {
+			t.Errorf("accepted invalid candidate list %q", address)
+		}
+	}
+	if got, ok := parseDirectIPv6("FD00:0::1,fd00::1"); !ok || len(got) != 1 || got[0] != "fd00::1" {
+		t.Fatalf("unexpected canonical candidates: %v, %t", got, ok)
+	}
+}
+
+func TestDirectOfferObservedAddress(t *testing.T) {
+	connection := tunnel{port: "31000", share: &share{invitation: "invite", directIP: "192.168.20.3",
+		directIPv6: []string{"fd00::3", "2001:db8::3"}, dualStack: true, directPin: "fingerprint"}}
+	for _, match := range []struct {
+		address    string
+		dualStack  bool
+		candidates string
+	}{
+		{"2001:db8::4", true, "DIRECT2 invite [fd00::3]:31000,192.168.20.3:31000,[2001:db8::3]:31000,[2001:db8::4]:31000"},
+		{"2001:db8::3", true, "DIRECT2 invite [fd00::3]:31000,192.168.20.3:31000,[2001:db8::3]:31000"},
+		{"198.51.100.3", true, "DIRECT2 invite [fd00::3]:31000,192.168.20.3:31000,[2001:db8::3]:31000,198.51.100.3:31000"},
+		{"2001:db8::4", false, "DIRECT invite 192.168.20.3:31000 -"},
+	} {
+		if got := connection.directOffer("ticket", match.address, match.dualStack); got != match.candidates+" fingerprint ticket" {
+			t.Errorf("unexpected offer with observed address %s: %s", match.address, got)
 		}
 	}
 }
