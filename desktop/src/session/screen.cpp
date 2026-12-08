@@ -889,7 +889,7 @@ BOOL CALLBACK RDScreenViewer::InstallCursorHandler(HWND window, LPARAM data)
 		[thread](const auto &entry) { return entry.first == thread; });
 	if (existing == viewer->m_cursorHooks.end())
 	{
-		if (const auto hook = SetWindowsHookExW(WH_CALLWNDPROCRET, CursorHook, nullptr, thread))
+		if (const auto hook = SetWindowsHookExW(WH_CALLWNDPROC, CursorHook, nullptr, thread))
 			viewer->m_cursorHooks.emplace_back(thread, hook);
 	}
 	return TRUE;
@@ -897,15 +897,18 @@ BOOL CALLBACK RDScreenViewer::InstallCursorHandler(HWND window, LPARAM data)
 
 LRESULT CALLBACK RDScreenViewer::CursorHook(int code, WPARAM wParam, LPARAM lParam)
 {
-	const auto result = CallNextHookEx(nullptr, code, wParam, lParam);
-	if (code != HC_ACTION)
-		return result;
-	const auto &message = *reinterpret_cast<const CWPRETSTRUCT *>(lParam);
-	if (message.message != WM_SETCURSOR || reinterpret_cast<HWND>(message.wParam) != message.hwnd
-		|| LOWORD(message.lParam) != HTCLIENT)
-		return result;
-	handleCursor(message.hwnd, true);
-	return result;
+	if (code == HC_ACTION)
+	{
+		const auto &message = *reinterpret_cast<const CWPSTRUCT *>(lParam);
+		if (message.message == WM_SETCURSOR && reinterpret_cast<HWND>(message.wParam) == message.hwnd
+			&& LOWORD(message.lParam) == HTCLIENT)
+		{
+			std::lock_guard<std::mutex> lock(gs_cursorLock);
+			if (viewerForCursor(message.hwnd))
+				SetWindowSubclass(message.hwnd, CursorProcedure, CURSOR_SUBCLASS, 0);
+		}
+	}
+	return CallNextHookEx(nullptr, code, wParam, lParam);
 }
 
 LRESULT CALLBACK RDScreenViewer::CursorProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam,
@@ -913,24 +916,38 @@ LRESULT CALLBACK RDScreenViewer::CursorProcedure(HWND window, UINT message, WPAR
 {
 	if (message == WM_NCDESTROY)
 		RemoveWindowSubclass(window, CursorProcedure, id);
+	const bool clientCursor = message == WM_SETCURSOR && reinterpret_cast<HWND>(wParam) == window
+		&& LOWORD(lParam) == HTCLIENT;
+	// Keep the scaled cursor selected when the control would only reinstall the same native shape.
+	if (clientCursor && handleCursor(window, true))
+		return TRUE;
 	const auto result = DefSubclassProc(window, message, wParam, lParam);
+	if (clientCursor)
+		return handleCursor(window, false) ? TRUE : result;
 	POINT point{};
 	if (message == WM_MOUSEMOVE && GetCursorPos(&point) && WindowFromPoint(point) == window)
 		handleCursor(window, false);
+	if (message == WM_MOUSELEAVE || message == WM_NCDESTROY)
+	{
+		std::lock_guard<std::mutex> lock(gs_cursorLock);
+		if (auto *viewer = viewerForCursor(window); viewer && viewer->m_cursorWindow == window)
+			viewer->m_cursorWindow = nullptr;
+	}
 	return result;
 }
 
-void RDScreenViewer::handleCursor(HWND window, bool installSubclass)
+RDScreenViewer *RDScreenViewer::viewerForCursor(HWND window)
 {
 	const auto frame = GetAncestor(window, GA_ROOT);
-	std::lock_guard<std::mutex> lock(gs_cursorLock);
 	auto *viewer = static_cast<RDScreenViewer *>(GetPropW(frame, CURSOR_VIEWER_PROPERTY));
-	if (viewer && (window == viewer->m_control || IsChild(viewer->m_control, window)))
-	{
-		if (installSubclass)
-			SetWindowSubclass(window, CursorProcedure, CURSOR_SUBCLASS, 0);
-		viewer->applyScaledCursor();
-	}
+	return viewer && (window == viewer->m_control || IsChild(viewer->m_control, window)) ? viewer : nullptr;
+}
+
+bool RDScreenViewer::handleCursor(HWND window, bool onlyCached)
+{
+	std::lock_guard<std::mutex> lock(gs_cursorLock);
+	auto *viewer = viewerForCursor(window);
+	return viewer && viewer->applyScaledCursor(window, onlyCached);
 }
 
 void RDScreenViewer::updateCursor(double scale)
@@ -954,32 +971,48 @@ void RDScreenViewer::updateCursor(double scale)
 		SendNotifyMessageW(target, WM_SETCURSOR, reinterpret_cast<WPARAM>(target), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
 }
 
-void RDScreenViewer::applyScaledCursor()
+bool RDScreenViewer::applyScaledCursor(HWND window, bool onlyCached)
 {
 	if (m_cursorScale == 1.0)
 	{
 		releaseScaledCursor();
-		return;
+		return false;
 	}
 	const auto current = GetCursor();
+	if (onlyCached && (window != m_cursorWindow || !m_scaledCursor
+		|| (current != m_scaledCursor && current != m_sourceCursor)))
+		return false;
 	const auto source = current == m_scaledCursor && current ? m_sourceCursor : current;
 	if (!source)
-		return;
+		return false;
 	if (source != m_sourceCursor || m_cursorScale != m_appliedCursorScale)
 	{
 		const auto size = CursorDimensions(source);
 		if (size.cx <= 0 || size.cy <= 0)
-			return;
+			return false;
 		const auto width = std::max(1, static_cast<int>(std::lround(size.cx * m_cursorScale)));
 		const auto height = std::max(1, static_cast<int>(std::lround(size.cy * m_cursorScale)));
 		const auto scaled = static_cast<HCURSOR>(CopyImage(source, IMAGE_CURSOR, width, height, 0));
-		releaseScaledCursor();
+		if (!scaled)
+			return false;
+		SetCursor(scaled);
+		if (m_scaledCursor)
+			DestroyCursor(m_scaledCursor);
 		m_scaledCursor = scaled;
 		m_sourceCursor = source;
 		m_appliedCursorScale = m_cursorScale;
 	}
-	if (m_scaledCursor)
+	if (!m_scaledCursor)
+		return false;
+	if (GetCursor() != m_scaledCursor)
 		SetCursor(m_scaledCursor);
+	if (window != m_cursorWindow)
+	{
+		TRACKMOUSEEVENT leave{sizeof(leave), TME_LEAVE, window, 0};
+		if (TrackMouseEvent(&leave))
+			m_cursorWindow = window;
+	}
+	return true;
 }
 
 void RDScreenViewer::releaseScaledCursor()
@@ -992,6 +1025,7 @@ void RDScreenViewer::releaseScaledCursor()
 	}
 	m_sourceCursor = nullptr;
 	m_scaledCursor = nullptr;
+	m_cursorWindow = nullptr;
 }
 
 void RDScreenViewer::close()

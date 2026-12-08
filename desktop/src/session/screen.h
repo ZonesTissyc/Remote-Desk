@@ -81,7 +81,8 @@ private:
 	static LRESULT CALLBACK CursorProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam,
 		UINT_PTR id, DWORD_PTR data);
 	static BOOL CALLBACK InstallCursorHandler(HWND window, LPARAM data);
-	static void handleCursor(HWND window, bool installSubclass);
+	static RDScreenViewer *viewerForCursor(HWND window);
+	static bool handleCursor(HWND window, bool onlyCached);
 	bool createFullscreenBanner(HINSTANCE instance);
 	void layout();
 	void toggleFullscreen();
@@ -89,7 +90,7 @@ private:
 	void layoutFullscreenBanner(int clientWidth);
 	void updateFullscreenBanner();
 	void updateCursor(double scale);
-	void applyScaledCursor();
+	bool applyScaledCursor(HWND window, bool onlyCached);
 	void releaseScaledCursor();
 
 	HWND m_frame = nullptr;
@@ -116,6 +117,7 @@ private:
 	SIZE m_remoteSize{};
 	double m_cursorScale = 1.0;
 	double m_appliedCursorScale = 1.0;
+	HWND m_cursorWindow = nullptr;
 	HCURSOR m_sourceCursor = nullptr;
 	HCURSOR m_scaledCursor = nullptr;
 	std::vector<std::pair<DWORD, HHOOK>> m_cursorHooks;
