@@ -86,6 +86,15 @@ CGO_ENABLED=0 go build -trimpath -o build/relay .
 
 桌面两端按角色、架构分别分发相应可执行文件。中转发布 Go 可执行文件、按示例填写的配置文件、TLS 证书及私钥。SQLite 文件在运行时创建，目录需预先存在并对服务进程可写。
 
+公测版可在同一 x64 构建目录生成。它为首次使用的用户预设阿里云武汉中转地址和证书指纹。已保存的中转设置仍然有效。公测用户在「中转设置」中填写获发的 API Key。
+
+```powershell
+cmake --build desktop/build/x64 --config Release --target RemoteDeskPublicBeta RemoteDeskHostPublicBeta
+$release = 'desktop/build/x64/Release'
+Compress-Archive -LiteralPath "$release/RemoteDesk-公测.exe", "$release/RemoteDeskHost-公测.exe" `
+    -DestinationPath "$release/RemoteDesk-x64-公测.zip" -Force
+```
+
 中转运行时直接提供嵌入的前端页面，页面更新需要重新构建前端并重新编译 Go 程序。数据库、私钥和部署配置放在运行目录中管理。
 
 `desktop/build`、`relay/build` 中的本机工具链、临时联调脚本和试用凭据均由 Git 忽略。全新检出按本文命令构建即可。

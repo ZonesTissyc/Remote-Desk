@@ -16,6 +16,12 @@ constexpr wchar_t REMOTE_EXECUTION_VALUE[] = L"AllowRemoteExecution";
 constexpr wchar_t CLIPBOARD_VALUE[] = L"ShareClipboard";
 constexpr wchar_t DIRECT_VALUE[] = L"AllowDirect";
 
+#ifdef REMOTE_DESK_PUBLIC_BETA
+constexpr const wchar_t *DEFAULT_RELAY_ADDRESS = WUHAN_RELAY_PRESET.m_address;
+#else
+constexpr const wchar_t *DEFAULT_RELAY_ADDRESS = L"";
+#endif // REMOTE_DESK_PUBLIC_BETA
+
 const wchar_t *PreferencesPath(bool host)
 {
 	return host ? L"Software\\RemoteDesk\\Host" : L"Software\\RemoteDesk\\Controller";
@@ -37,13 +43,14 @@ bool SaveEnabled(bool host, const wchar_t *name, bool enabled)
 		REG_DWORD, &value, sizeof(value)) == ERROR_SUCCESS;
 }
 
-std::wstring LoadText(const wchar_t *path, const wchar_t *name)
+std::wstring LoadText(const wchar_t *path, const wchar_t *name, const wchar_t *defaultValue = L"")
 {
 	wchar_t value[513]{};
 	DWORD bytes = sizeof(value);
-	if (RegGetValueW(HKEY_CURRENT_USER, path, name, RRF_RT_REG_SZ, nullptr, value, &bytes) != ERROR_SUCCESS)
-		return {};
-	return value;
+	const auto result = RegGetValueW(HKEY_CURRENT_USER, path, name, RRF_RT_REG_SZ, nullptr, value, &bytes);
+	if (result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND)
+		return defaultValue;
+	return result == ERROR_SUCCESS ? value : L"";
 }
 
 bool SaveText(HKEY key, const wchar_t *name, const std::wstring &value)
@@ -79,10 +86,10 @@ std::wstring RelayPresetPath(const RDRelayPreset &preset)
 	return std::wstring(L"Software\\RemoteDesk\\RelayPresets\\") + preset.m_id;
 }
 
-RDConnectionSettings LoadSettings(const wchar_t *path, bool transportEnabled)
+RDConnectionSettings LoadSettings(const wchar_t *path, bool transportEnabled, const wchar_t *defaultAddress = L"")
 {
 	RDConnectionSettings settings;
-	settings.m_address = LoadText(path, L"RelayAddress");
+	settings.m_address = LoadText(path, L"RelayAddress", defaultAddress);
 	settings.m_fingerprint = LoadText(path, L"TlsSha256");
 	settings.m_apiKey = LoadProtectedKey(path);
 	if (transportEnabled)
@@ -155,7 +162,7 @@ const wchar_t *DefaultRelayFingerprint(std::wstring_view address)
 
 RDConnectionSettings LoadPreferences(bool host)
 {
-	auto settings = LoadSettings(PreferencesPath(host), !host);
+	auto settings = LoadSettings(PreferencesPath(host), !host, DEFAULT_RELAY_ADDRESS);
 	for (const auto &preset : RELAY_PRESETS)
 	{
 		if (settings.m_address != preset.m_address)
