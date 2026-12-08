@@ -302,8 +302,8 @@ const char *TransportName(RDTransportPreference value)
 	return value == RDTransportPreference::Kcp ? "kcp" : "auto";
 }
 
-constexpr const char *SET_RELAY_USAGE = IS_PUBLIC_BETA ? "config set --transport auto|tcp|kcp"
-	: "config set --relay HOST:PORT --key-stdin [--fingerprint SHA256] [--transport auto|tcp|kcp]";
+constexpr const char *SET_RELAY_USAGE =
+	"config set [--relay HOST:PORT] [--key-stdin] [--fingerprint SHA256] [--transport auto|tcp|kcp]";
 
 int Configure(const std::vector<std::wstring> &args)
 {
@@ -333,8 +333,6 @@ int Configure(const std::vector<std::wstring> &args)
 	for (size_t index = 1; index < args.size(); ++index)
 	{
 		const auto &option = args[index];
-		if (IS_PUBLIC_BETA && option != L"--transport")
-			return ReportError("public_beta_relay_locked");
 		if (option == L"--key-stdin")
 		{
 			readKey = true;
@@ -381,6 +379,8 @@ int Configure(const std::vector<std::wstring> &args)
 			return ReportError("invalid_config_option");
 		}
 	}
+	if (IS_PUBLIC_BETA && settings.m_address == WUHAN_RELAY_PRESET.m_address && (readKey || fingerprintSet))
+		return ReportError("public_beta_relay_locked");
 	if (readKey)
 		settings.m_apiKey = ReadKey();
 	if (fingerprintSet)
@@ -393,8 +393,8 @@ int Configure(const std::vector<std::wstring> &args)
 	const auto preset = std::find_if(RELAY_PRESETS.begin(), RELAY_PRESETS.end(), [&settings](const auto &candidate) {
 		return settings.m_address == candidate.m_address;
 	});
-	const bool savedRelay = IS_PUBLIC_BETA || (preset == RELAY_PRESETS.end() ? SaveCustomRelay(false, settings)
-		: SaveRelayPreset(*preset, settings));
+	const bool savedRelay = preset == RELAY_PRESETS.end() ? SaveCustomRelay(false, settings)
+		: IS_PUBLIC_BETA || SaveRelayPreset(*preset, settings);
 	if (!savedRelay || !SavePreferences(false, settings))
 		return ReportError("config_save_failed");
 	WriteCli(false, "{\"saved\":true}\n");

@@ -75,7 +75,6 @@ constexpr int PERMISSION_COLUMNS = 2;
 constexpr int PERMISSION_GAP = 16;
 constexpr int PERMISSION_WIDTH = (FORM_WIDTH - PERMISSION_GAP) / PERMISSION_COLUMNS;
 constexpr size_t CUSTOM_RELAY = rd::RELAY_PRESETS.size();
-constexpr size_t RELAY_OPTION_COUNT = CUSTOM_RELAY + (rd::IS_PUBLIC_BETA ? 0 : 1);
 constexpr UINT_PTR RELAY_CHECK_TIMER = 1;
 constexpr UINT_PTR FILE_PROGRESS_TIMER = 2;
 constexpr UINT_PTR AUTOMATION_TIMER = 3;
@@ -581,14 +580,13 @@ bool RDApplication::createControls()
 		SendMessageW(m_relayPreset, WM_SETFONT, reinterpret_cast<WPARAM>(m_editFont), FALSE);
 		SendMessageW(m_relayPreset, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), pixels(PRESET_HEIGHT - 6));
 		SendMessageW(m_relayPreset, CB_SETITEMHEIGHT, 0, pixels(PRESET_HEIGHT));
-		for (size_t index = 0; index < RELAY_OPTION_COUNT; ++index)
-			SendMessageW(m_relayPreset, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Text(RELAY_LABELS[index]).c_str()));
+		for (UINT label : RELAY_LABELS)
+			SendMessageW(m_relayPreset, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Text(label).c_str()));
 	}
 	m_testRelay = addButton(TestRelayButtonId, RID_RELAY_TEST, ACTION_X, PRESET_Y, ACTION_WIDTH, PRESET_HEIGHT);
 	m_address = addEdit(RelayAddressId, ADDRESS_Y, FORM_WIDTH, RID_ADDRESS_ENTRY);
-	const DWORD locked = rd::IS_PUBLIC_BETA ? ES_READONLY : 0;
-	m_key = addEdit(ApiKeyId, KEY_Y, FORM_WIDTH, 0, ES_PASSWORD | locked);
-	m_fingerprint = addEdit(FingerprintId, FINGERPRINT_Y, FORM_WIDTH, RID_TLS_FINGERPRINT_HINT, locked);
+	m_key = addEdit(ApiKeyId, KEY_Y, FORM_WIDTH, 0, ES_PASSWORD);
+	m_fingerprint = addEdit(FingerprintId, FINGERPRINT_Y, FORM_WIDTH, RID_TLS_FINGERPRINT_HINT);
 	if (IS_HOST)
 	{
 		m_sessionTools = addButton(SessionToolsButtonId, RID_SESSION_TOOLS, ACTION_X, SHARE_ACTION_Y,
@@ -636,7 +634,7 @@ void RDApplication::openScreen(bool settings)
 	if (settings)
 	{
 		m_relayIndex = RelayIndex(m_settings.m_address);
-		for (size_t index = 0; index < RELAY_OPTION_COUNT; ++index)
+		for (size_t index = 0; index < m_relays.size(); ++index)
 		{
 			auto &row = m_relays[index];
 			row.m_settings = index == CUSTOM_RELAY ? rd::LoadCustomRelay(IS_HOST)
@@ -649,7 +647,7 @@ void RDApplication::openScreen(bool settings)
 		}
 		SendMessageW(m_relayPreset, CB_SETCURSEL, m_relayIndex, 0);
 		showRelayDraft();
-		for (size_t index = 0; index < RELAY_OPTION_COUNT; ++index)
+		for (size_t index = 0; index < m_relays.size(); ++index)
 			startRelayCheck(index);
 	}
 	else
@@ -716,7 +714,10 @@ void RDApplication::showRelayDraft()
 {
 	m_loadingRelay = true;
 	const auto &settings = m_relays[m_relayIndex].m_settings;
+	const bool locked = rd::IS_PUBLIC_BETA && m_relayIndex != CUSTOM_RELAY;
 	SendMessageW(m_address, EM_SETREADONLY, m_relayIndex != CUSTOM_RELAY, 0);
+	SendMessageW(m_key, EM_SETREADONLY, locked, 0);
+	SendMessageW(m_fingerprint, EM_SETREADONLY, locked, 0);
 	SetWindowTextW(m_address, settings.m_address.c_str());
 	SetWindowTextW(m_key, settings.m_apiKey.c_str());
 	const auto *defaultFingerprint = rd::DefaultRelayFingerprint(settings.m_address);
@@ -733,7 +734,7 @@ void RDApplication::showRelayDraft()
 rd::RDConnectionSettings RDApplication::relayDraft() const
 {
 	auto settings = m_relays[m_relayIndex].m_settings;
-	if (!rd::IS_PUBLIC_BETA)
+	if (!rd::IS_PUBLIC_BETA || m_relayIndex == CUSTOM_RELAY)
 	{
 		settings.m_address = Trim(ReadEdit(m_address));
 		settings.m_apiKey = Trim(ReadEdit(m_key));
@@ -879,9 +880,16 @@ void RDApplication::saveSettings()
 		return;
 	}
 	const auto &custom = m_relays[CUSTOM_RELAY].m_settings;
+	if (rd::IS_PUBLIC_BETA && (settings.m_address.empty() || settings.m_address == rd::WUHAN_RELAY_PRESET.m_address))
+	{
+		auto preset = rd::LoadRelayPreset(rd::WUHAN_RELAY_PRESET);
+		preset.m_transport = settings.m_transport;
+		settings = std::move(preset);
+	}
 	const auto activeIndex = RelayIndex(settings.m_address);
-	const bool saved = rd::IS_PUBLIC_BETA || (activeIndex == CUSTOM_RELAY ? rd::SaveCustomRelay(IS_HOST, settings)
-		: rd::SaveCustomRelay(IS_HOST, custom) && rd::SaveRelayPreset(rd::RELAY_PRESETS[activeIndex], settings));
+	const bool saved = activeIndex == CUSTOM_RELAY ? rd::SaveCustomRelay(IS_HOST, settings)
+		: rd::SaveCustomRelay(IS_HOST, custom)
+			&& (rd::IS_PUBLIC_BETA || rd::SaveRelayPreset(rd::RELAY_PRESETS[activeIndex], settings));
 	if (!saved || !rd::SavePreferences(IS_HOST, settings))
 	{
 		showFeedback(Text(RID_CONFIG_SAVE_FAILED), true);
@@ -2055,7 +2063,8 @@ void RDApplication::drawForm(Gdiplus::Graphics &graphics) const
 		ui::text(graphics, Text(RID_RELAY_PRESET).c_str(), {FORM_X, PRESET_Y - 24, FORM_WIDTH, 22}, 14, ui::ink);
 		ui::text(graphics, Text(RID_RELAY_ADDRESS).c_str(), {FORM_X, ADDRESS_Y - 27, FORM_WIDTH, 22}, 14, ui::ink);
 		drawField(graphics, ADDRESS_Y, FORM_WIDTH, focus == m_address);
-		ui::text(graphics, Text(rd::IS_PUBLIC_BETA ? RID_KEY_BUILT_IN : RID_KEY).c_str(),
+		const bool locked = rd::IS_PUBLIC_BETA && m_relayIndex != CUSTOM_RELAY;
+		ui::text(graphics, Text(locked ? RID_KEY_BUILT_IN : RID_KEY).c_str(),
 			{FORM_X, KEY_Y - 27, FORM_WIDTH, 22}, 14, ui::ink);
 		drawField(graphics, KEY_Y, FORM_WIDTH, focus == m_key);
 		if (m_advancedOpen)

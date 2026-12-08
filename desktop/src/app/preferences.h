@@ -23,13 +23,11 @@ struct RDRelayPreset
 
 #ifdef REMOTE_DESK_PUBLIC_BETA
 inline constexpr bool IS_PUBLIC_BETA = true;
-inline constexpr wchar_t WUHAN_RELAY_ADDRESS[] = L"aliyun-wuhan.ztcdream.com:18000";
 #else
 inline constexpr bool IS_PUBLIC_BETA = false;
-inline constexpr wchar_t WUHAN_RELAY_ADDRESS[] = L"8.148.72.117:18000";
 #endif // REMOTE_DESK_PUBLIC_BETA
 
-inline constexpr RDRelayPreset WUHAN_RELAY_PRESET{L"Wuhan", WUHAN_RELAY_ADDRESS,
+inline constexpr RDRelayPreset WUHAN_RELAY_PRESET{L"Wuhan", L"8.148.72.117:18000",
 	L"201AC2F0B7402A6B69F63ED1AAA59BB02D1B35B5FDFCCD26F033239266774D3D"};
 
 #ifdef REMOTE_DESK_PUBLIC_BETA

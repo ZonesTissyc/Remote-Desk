@@ -25,6 +25,14 @@ const wchar_t *PreferencesPath(bool host)
 	return host ? L"Software\\RemoteDesk\\Host" : L"Software\\RemoteDesk\\Controller";
 }
 
+std::wstring RelayPreferencesPath(bool host)
+{
+	std::wstring path = PreferencesPath(host);
+	if (IS_PUBLIC_BETA)
+		path += L"\\PublicBeta";
+	return path;
+}
+
 bool LoadEnabled(bool host, const wchar_t *name)
 {
 	DWORD value = 0;
@@ -160,14 +168,20 @@ const wchar_t *DefaultRelayFingerprint(std::wstring_view address)
 
 RDConnectionSettings LoadPreferences(bool host)
 {
+	const auto path = RelayPreferencesPath(host);
+	auto settings = LoadSettings(path.c_str(), !host);
 	if (IS_PUBLIC_BETA)
 	{
-		auto settings = LoadRelayPreset(WUHAN_RELAY_PRESET);
-		if (!host)
+		if (!host && LoadText(path.c_str(), L"Transport").empty())
 			settings.m_transport = LoadTransport(PreferencesPath(false));
+		if (settings.m_address.empty() || settings.m_address == WUHAN_RELAY_PRESET.m_address)
+		{
+			auto preset = LoadRelayPreset(WUHAN_RELAY_PRESET);
+			preset.m_transport = settings.m_transport;
+			return preset;
+		}
 		return settings;
 	}
-	auto settings = LoadSettings(PreferencesPath(host), !host);
 	for (const auto &preset : RELAY_PRESETS)
 	{
 		if (settings.m_address != preset.m_address)
@@ -200,16 +214,18 @@ RDConnectionSettings LoadPreferences(bool host)
 
 bool SavePreferences(bool host, const RDConnectionSettings &settings)
 {
-	if (IS_PUBLIC_BETA)
+	const auto path = RelayPreferencesPath(host);
+	if constexpr (IS_PUBLIC_BETA)
 	{
-		if (host)
-			return true;
-		const auto *transport = TransportValue(settings.m_transport);
-		const auto bytes = static_cast<DWORD>((wcslen(transport) + 1) * sizeof(wchar_t));
-		return RegSetKeyValueW(HKEY_CURRENT_USER, PreferencesPath(false), L"Transport", REG_SZ, transport, bytes)
-			== ERROR_SUCCESS;
+		if (settings.m_address == WUHAN_RELAY_PRESET.m_address)
+		{
+			RDConnectionSettings preset;
+			preset.m_address = WUHAN_RELAY_PRESET.m_address;
+			preset.m_transport = settings.m_transport;
+			return SaveSettings(path.c_str(), preset, !host);
+		}
 	}
-	return SaveSettings(PreferencesPath(host), settings, !host);
+	return SaveSettings(path.c_str(), settings, !host);
 }
 
 bool LoadRemoteExecutionAllowed()
@@ -244,13 +260,13 @@ bool SaveDirectAllowed(bool host, bool allowed)
 
 RDConnectionSettings LoadCustomRelay(bool host)
 {
-	const auto path = std::wstring(PreferencesPath(host)) + L"\\CustomRelay";
+	const auto path = RelayPreferencesPath(host) + L"\\CustomRelay";
 	return LoadSettings(path.c_str(), !host);
 }
 
 bool SaveCustomRelay(bool host, const RDConnectionSettings &settings)
 {
-	const auto path = std::wstring(PreferencesPath(host)) + L"\\CustomRelay";
+	const auto path = RelayPreferencesPath(host) + L"\\CustomRelay";
 	return SaveSettings(path.c_str(), settings, !host);
 }
 
