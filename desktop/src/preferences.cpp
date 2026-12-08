@@ -12,6 +12,8 @@ namespace rd
 namespace
 {
 
+constexpr wchar_t REMOTE_EXECUTION_VALUE[] = L"AllowRemoteExecution";
+
 const wchar_t *PreferencesPath(bool host)
 {
 	return host ? L"Software\\RemoteDesk\\Host" : L"Software\\RemoteDesk\\Controller";
@@ -169,6 +171,22 @@ RDConnectionSettings LoadPreferences(bool host)
 bool SavePreferences(bool host, const RDConnectionSettings &settings)
 {
 	return SaveSettings(PreferencesPath(host), settings, !host);
+}
+
+bool LoadRemoteExecutionAllowed()
+{
+	DWORD value = 0;
+	DWORD size = sizeof(value);
+	const auto result = RegGetValueW(HKEY_CURRENT_USER, PreferencesPath(true), REMOTE_EXECUTION_VALUE,
+		RRF_RT_REG_DWORD, nullptr, &value, &size);
+	return result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND || (result == ERROR_SUCCESS && value == 1);
+}
+
+bool SaveRemoteExecutionAllowed(bool allowed)
+{
+	const DWORD value = allowed ? 1 : 0;
+	return RegSetKeyValueW(HKEY_CURRENT_USER, PreferencesPath(true), REMOTE_EXECUTION_VALUE,
+		REG_DWORD, &value, sizeof(value)) == ERROR_SUCCESS;
 }
 
 RDConnectionSettings LoadCustomRelay(bool host)

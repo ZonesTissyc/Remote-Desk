@@ -26,7 +26,7 @@ public:
 	bool start(const std::wstring &command, bool interactive);
 	bool write(std::string_view data);
 	void poll(const RDTerminalOutput &output);
-	void stop();
+	bool stop();
 
 private:
 	RDTerminal(const RDTerminal &) = delete;

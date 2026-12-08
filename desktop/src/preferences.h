@@ -29,6 +29,8 @@ inline constexpr std::array<RDRelayPreset, 2> RELAY_PRESETS{{
 const wchar_t *DefaultRelayFingerprint(std::wstring_view address);
 RDConnectionSettings LoadPreferences(bool host);
 bool SavePreferences(bool host, const RDConnectionSettings &settings);
+bool LoadRemoteExecutionAllowed();
+bool SaveRemoteExecutionAllowed(bool allowed);
 RDConnectionSettings LoadCustomRelay(bool host);
 bool SaveCustomRelay(bool host, const RDConnectionSettings &settings);
 RDConnectionSettings LoadRelayPreset(const RDRelayPreset &preset);

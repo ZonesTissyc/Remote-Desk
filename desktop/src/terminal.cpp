@@ -290,9 +290,11 @@ void RDTerminal::poll(const RDTerminalOutput &output)
 	stop();
 }
 
-void RDTerminal::stop()
+bool RDTerminal::stop()
 {
+	const bool running = m_process != nullptr;
 	m_process.reset();
+	return running;
 }
 
 std::wstring EncodeTerminalFrame(char type, std::string_view data)
