@@ -4,6 +4,9 @@
 
 STRINGTABLE
 BEGIN
+    RID_REMOTE_TERMINAL      "远程终端"
+    RID_TERMINAL_APPROVAL    "当前主控请求运行远程命令。允许后，对方可在本次控制期间以当前被控用户的权限执行命令。是否允许？"
+    RID_TERMINAL_OPEN_FAILED "无法打开远程终端。"
     RID_CONTROLLER_TITLE    "远程桌面 - 主控端"
     RID_HOST_TITLE          "远程桌面 - 被控端"
     RID_CONNECT_HEADING     "连接远程电脑"

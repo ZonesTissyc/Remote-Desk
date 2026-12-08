@@ -44,6 +44,31 @@
 
 当前主控界面显示连接状态。明确的控制权标识和手动申请、移交控制操作仍待实现。
 
+## 远程终端
+
+两端更新后，取得控制权的主控可以在配对窗口点击「远程终端」。被控端确认后，主控打开一个到被控机的 CMD 会话。目录和环境变量在同一个终端中保留。关闭终端、断开共享或失去控制权会结束此终端及其子进程。
+
+支持 Windows 伪控制台的被控端提供终端输入输出及 `Ctrl+C`。较旧的 Windows 使用重定向管道，支持基本行输入，`Ctrl+C` 会结束当前终端。远程命令继承被控程序的系统权限。需要管理员权限时，由被控用户先以管理员身份启动被控端。
+
+## 命令行
+
+`RemoteDesk.exe --help` 显示命令列表。CLI 和 GUI 共用 Windows 用户配置。PowerShell 直接运行 GUI 子系统程序时可用管道等待一次性命令，例如 `& .\RemoteDesk.exe config show | Out-Host`。脚本也可以启动子进程并分别读取标准输出、标准错误和退出码。
+
+| 命令 | 行为 |
+| --- | --- |
+| `config set --relay HOST:PORT --key-stdin [--fingerprint SHA256] [--transport auto\|tcp\|kcp]` | 从标准输入读取 API Key 并保存中转配置。省略 `--key-stdin` 时沿用对应中转已存的 Key。 |
+| `config show`、`config test` | 查看有效配置或检测中转连通和鉴权，输出不含 API Key。 |
+| `connect PAIRING_CODE` | 创建后台主控会话并返回 JSON，包含 `session`、连接状态和控制权限。被控端须先允许控制并显示配对码。 |
+| `status SESSION`、`disconnect SESSION` | 查询或结束后台会话。下列命令也使用建连返回的会话 ID。 |
+| `display SESSION`、`click SESSION X Y` | 查询被控共享区域大小，或按该区域左上角为原点的零基像素坐标单击。坐标与本地主控窗口大小无关。 |
+| `file-send SESSION PATH [--to-desktop]` | 发起原有文件传输，由被控端确认。续传时重新发送同一文件，接收端使用原保存位置。 |
+| `file-receive SESSION PATH` | 为下一次收到的文件邀请指定本地保存路径。该设置只使用一次，已有同名目标文件会保留。 |
+| `file-status SESSION`、`file-pause SESSION` | 查询当前传输状态和字节进度，或暂停传输及取消等待接收。 |
+| `exec SESSION "CMD COMMAND"` | 一次性执行 CMD 命令，原样输出远端标准输出和标准错误字节，进程退出码为远端命令退出码。 |
+| `shell SESSION` | 从交互式控制台打开远程 CMD。同一会话一次处理一个 CLI 请求。 |
+
+终端和文件操作仅对拥有控制权的主控开放。首次发起终端或执行命令需要被控端确认。被控端升级后可使用新增终端和像素点击协议，基础配对、观看和原有文件传输继续使用原会话协议。
+
 ## 本地配置与环境变量
 
 设置保存到当前用户的注册表。

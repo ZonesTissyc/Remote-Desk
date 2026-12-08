@@ -35,6 +35,7 @@ public:
 	void stop();
 	void setSessionReceiver(RDSessionMessage receiver);
 	bool sendSessionMessage(std::wstring_view message) const;
+	bool getSharedRect(RECT &rect) const;
 
 private:
 	RDScreenHost(const RDScreenHost &) = delete;
@@ -59,7 +60,7 @@ public:
 	RDScreenViewer() = default;
 	~RDScreenViewer();
 	HRESULT open(HWND parent, HINSTANCE instance, const std::wstring &title, const std::wstring &invitation,
-		const std::wstring &connectionInfo);
+		const std::wstring &connectionInfo, bool visible);
 	void setConnectionInfo(const std::wstring &connectionInfo);
 	void setFullscreenStatus(const std::wstring &protocol, std::function<unsigned long()> readLatency);
 	bool handleShortcut(const MSG &message);

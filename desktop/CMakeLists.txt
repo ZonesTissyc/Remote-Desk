@@ -10,7 +10,7 @@ endif()
 function(add_remote_desk target)
     add_executable(${target} WIN32
         src/main.cpp src/connection.cpp src/relaystream.cpp src/kcpsocket.cpp
-        src/screen.cpp src/preferences.cpp src/filetransfer.cpp src/strings.rc
+        src/screen.cpp src/preferences.cpp src/filetransfer.cpp src/terminal.cpp src/cli.cpp src/strings.rc
     )
     target_compile_features(${target} PRIVATE cxx_std_17)
     target_compile_definitions(${target} PRIVATE

@@ -450,13 +450,19 @@ bool RDScreenHost::sendSessionMessage(std::wstring_view message) const
 	return m_channelAttendee != CONST_ATTENDEE_ID_DEFAULT && SendSessionData(m_channel, m_channelAttendee, message);
 }
 
+bool RDScreenHost::getSharedRect(RECT &rect) const
+{
+	return m_session && SUCCEEDED(m_session->GetDesktopSharedRect(&rect.left, &rect.top, &rect.right, &rect.bottom))
+		&& rect.right > rect.left && rect.bottom > rect.top;
+}
+
 RDScreenViewer::~RDScreenViewer()
 {
 	close();
 }
 
 HRESULT RDScreenViewer::open(HWND parent, HINSTANCE instance, const std::wstring &title,
-	const std::wstring &invitation, const std::wstring &connectionInfo)
+	const std::wstring &invitation, const std::wstring &connectionInfo, bool visible)
 {
 	m_parent = parent;
 	if (!ATL::AtlAxWinInit())
@@ -568,8 +574,11 @@ HRESULT RDScreenViewer::open(HWND parent, HINSTANCE instance, const std::wstring
 		close();
 		return result;
 	}
-	ShowWindow(m_frame, SW_SHOW);
-	SetFocus(m_control);
+	if (visible)
+	{
+		ShowWindow(m_frame, SW_SHOW);
+		SetFocus(m_control);
+	}
 	return S_OK;
 }
 
