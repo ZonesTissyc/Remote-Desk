@@ -7,11 +7,33 @@ if(MSVC)
     set_property(TARGET kcp PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 
+set(remote_desk_sources
+    src/app/cli.cpp
+    src/app/cli.h
+    src/app/main.cpp
+    src/app/preferences.cpp
+    src/app/preferences.h
+    src/session/filetransfer.cpp
+    src/session/filetransfer.h
+    src/session/screen.cpp
+    src/session/screen.h
+    src/session/terminal.cpp
+    src/session/terminal.h
+    src/transport/connection.cpp
+    src/transport/connection.h
+    src/transport/kcpsocket.cpp
+    src/transport/kcpsocket.h
+    src/transport/relaystream.cpp
+    src/transport/relaystream.h
+    src/ui/drawing.h
+    src/ui/resources.h
+    src/ui/strings.rc
+)
+source_group(TREE "${CMAKE_CURRENT_SOURCE_DIR}/src" FILES ${remote_desk_sources})
+
 function(add_remote_desk target)
-    add_executable(${target} WIN32
-        src/main.cpp src/connection.cpp src/relaystream.cpp src/kcpsocket.cpp
-        src/screen.cpp src/preferences.cpp src/filetransfer.cpp src/terminal.cpp src/cli.cpp src/strings.rc
-    )
+    add_executable(${target} WIN32 ${remote_desk_sources})
+    target_include_directories(${target} PRIVATE src)
     target_compile_features(${target} PRIVATE cxx_std_17)
     target_compile_definitions(${target} PRIVATE
         UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN SECURITY_WIN32 WINVER=0x0601 _WIN32_WINNT=0x0601

@@ -6,10 +6,10 @@
 #ifndef __REMOTEDESK_FILETRANSFER_H__
 #define __REMOTEDESK_FILETRANSFER_H__
 
-#include "connection.h"
-
 #include <cstdint>
 #include <string_view>
+
+#include "transport/connection.h"
 
 namespace rd
 {

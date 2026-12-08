@@ -100,7 +100,7 @@ TLS、真实 RDP 画面、权限和 GUI 操作通过下面的三端步骤复测�
 
 反汇编与本机 ATL 头文件显示，容器创建时会调用 `_pAtlModule->Lock()`，原程序漏了 ATL 模块初始化。现由 `RDActiveXModule` 在应用运行前初始化模块，生命周期覆盖所有查看窗口的释放。修复后完成了上述画面、键鼠、双主控和撤销测试。
 
-相关代码在 `desktop/src/main.cpp` 和 `desktop/src/screen.cpp`。
+相关代码在 `desktop/src/app/main.cpp` 和 `desktop/src/session/screen.cpp`。
 
 ### Win7 共享监听地址连接超时
 

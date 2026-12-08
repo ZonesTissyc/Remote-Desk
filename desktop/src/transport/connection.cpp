@@ -9,7 +9,7 @@
 #include <array>
 #include <chrono>
 
-#include "screen.h"
+#include "session/screen.h"
 
 namespace rd
 {

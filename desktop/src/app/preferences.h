@@ -6,10 +6,10 @@
 #ifndef __REMOTEDESK_PREFERENCES_H__
 #define __REMOTEDESK_PREFERENCES_H__
 
-#include "connection.h"
-
 #include <array>
 #include <string_view>
+
+#include "transport/connection.h"
 
 namespace rd
 {

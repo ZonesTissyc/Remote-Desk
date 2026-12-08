@@ -4,12 +4,12 @@
 
 | 部分 | 主要实现 | 职责 |
 | --- | --- | --- |
-| 主控端 | `desktop/src/main.cpp`、`screen.cpp`、`connection.cpp` | Win32 配对界面、RDP Viewer 容器、本地回环监听、TLS 中继 |
+| 主控端 | `desktop/src/app/main.cpp`、`desktop/src/session/screen.cpp`、`desktop/src/transport/connection.cpp` | Win32 配对界面、RDP Viewer 容器、本地回环监听、TLS 中继 |
 | 被控端 | 同一套桌面源码，通过 `REMOTE_DESK_HOST` 构建角色 | 桌面共享、连接登记、按实际监听地址接入 RDP、分配键鼠权限 |
 | Go 中转 | `relay.go`、`main.go` | TLS 接入、Key 校验、配对码路由、独立隧道和字节计数 |
 | Web 后台 | `web/src/App.vue`、`admin.go`、`store.go` | 浏览器管理界面、HTTPS API、Key 和用量持久化 |
 
-`relaystream.cpp` 管理 Windows TCP 和 Schannel TLS 流，`kcpsocket.cpp` 负责 KCP 的 UDP 收发。`preferences.cpp` 管理两种桌面角色各自的设置，API Key 通过 DPAPI 保存。`strings.rc` 保存主要 UI 文案。
+`desktop/src/transport/relaystream.cpp` 管理 Windows TCP 和 Schannel TLS 流，同目录的 `kcpsocket.cpp` 负责 KCP 的 UDP 收发。`desktop/src/app/preferences.cpp` 管理两种桌面角色各自的设置，API Key 通过 DPAPI 保存。`desktop/src/ui/strings.rc` 保存主要 UI 文案。
 
 ## 连接流程
 

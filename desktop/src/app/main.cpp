@@ -22,13 +22,13 @@
 #include <utility>
 
 #include "cli.h"
-#include "connection.h"
-#include "drawing.h"
-#include "filetransfer.h"
 #include "preferences.h"
-#include "resources.h"
-#include "screen.h"
-#include "terminal.h"
+#include "session/filetransfer.h"
+#include "session/screen.h"
+#include "session/terminal.h"
+#include "transport/connection.h"
+#include "ui/drawing.h"
+#include "ui/resources.h"
 
 #pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 

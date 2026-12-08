@@ -33,7 +33,11 @@
 ```text
 desktop/
   CMakeLists.txt
-  src/                  Windows 主控和被控共享源码、资源
+  src/
+    app/                Windows 程序入口、CLI 和本地配置
+    session/            桌面共享、画面查看、文件传输和命令执行
+    transport/          中转连接、TCP/TLS 和 KCP
+    ui/                 绘图辅助、资源 ID 和界面文案
 relay/
   main.go               Go 命令行入口和配置
   relay.go              配对和字节中继

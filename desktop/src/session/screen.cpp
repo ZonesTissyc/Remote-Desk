@@ -18,7 +18,7 @@
 #include <mutex>
 #include <regex>
 
-#include "resources.h"
+#include "ui/resources.h"
 
 namespace rd
 {
