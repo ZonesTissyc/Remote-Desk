@@ -86,7 +86,7 @@ CGO_ENABLED=0 go build -trimpath -o build/relay .
 
 桌面两端按角色、架构分别分发相应可执行文件。中转发布 Go 可执行文件、按示例填写的配置文件、TLS 证书及私钥。SQLite 文件在运行时创建，目录需预先存在并对服务进程可写。
 
-公测版可在同一 x64 构建目录生成。首次启动使用阿里云武汉中转地址、证书指纹和公测专用 API Key。已保存的中转设置优先。公测 Key 写入构建目录内的 `public-beta-credentials.h`，该目录由 Git 忽略。签发公测包时使用单独的可撤销 Key。
+公测版可在同一 x64 构建目录生成。两端只提供「阿里云武汉」预设，固定使用 `aliyun-wuhan.ztcdream.com:18000`、内置证书指纹和公测专用 API Key。这三项在公测版中为只读。公测 Key 写入构建目录内的 `public-beta-credentials.h`，该目录由 Git 忽略。签发公测包时使用单独的可撤销 Key。
 
 ```powershell
 $betaKey = Read-Host '公测 API Key' -MaskInput

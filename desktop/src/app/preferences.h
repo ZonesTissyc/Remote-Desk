@@ -21,13 +21,25 @@ struct RDRelayPreset
 	const wchar_t *m_defaultFingerprint = L"";
 };
 
-inline constexpr RDRelayPreset WUHAN_RELAY_PRESET{L"Wuhan", L"8.148.72.117:18000",
+#ifdef REMOTE_DESK_PUBLIC_BETA
+inline constexpr bool IS_PUBLIC_BETA = true;
+inline constexpr wchar_t WUHAN_RELAY_ADDRESS[] = L"aliyun-wuhan.ztcdream.com:18000";
+#else
+inline constexpr bool IS_PUBLIC_BETA = false;
+inline constexpr wchar_t WUHAN_RELAY_ADDRESS[] = L"8.148.72.117:18000";
+#endif // REMOTE_DESK_PUBLIC_BETA
+
+inline constexpr RDRelayPreset WUHAN_RELAY_PRESET{L"Wuhan", WUHAN_RELAY_ADDRESS,
 	L"201AC2F0B7402A6B69F63ED1AAA59BB02D1B35B5FDFCCD26F033239266774D3D"};
 
+#ifdef REMOTE_DESK_PUBLIC_BETA
+inline constexpr std::array<RDRelayPreset, 1> RELAY_PRESETS{WUHAN_RELAY_PRESET};
+#else
 inline constexpr std::array<RDRelayPreset, 2> RELAY_PRESETS{{
 	{L"Pve", L"192.168.31.150:18443"},
 	WUHAN_RELAY_PRESET
 }};
+#endif // REMOTE_DESK_PUBLIC_BETA
 
 const wchar_t *DefaultRelayFingerprint(std::wstring_view address);
 RDConnectionSettings LoadPreferences(bool host);

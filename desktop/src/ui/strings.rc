@@ -8,6 +8,7 @@ BEGIN
     RID_ALLOW_REMOTE_EXECUTION "允许远程代码执行"
     RID_SHARE_CLIPBOARD     "共享剪贴板"
     RID_ALLOW_DIRECT        "允许尝试直连"
+    RID_KEY_BUILT_IN        "API Key（公测内置）"
     RID_TERMINAL_OPEN_FAILED "无法打开远程终端。"
     RID_REMOTE_TERMINAL_DISABLED "被控端已禁用终端"
     RID_CONTROLLER_TITLE    "远程桌面 - 主控端"

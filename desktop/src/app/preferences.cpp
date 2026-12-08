@@ -20,24 +20,6 @@ constexpr wchar_t REMOTE_EXECUTION_VALUE[] = L"AllowRemoteExecution";
 constexpr wchar_t CLIPBOARD_VALUE[] = L"ShareClipboard";
 constexpr wchar_t DIRECT_VALUE[] = L"AllowDirect";
 
-#ifdef REMOTE_DESK_PUBLIC_BETA
-constexpr const wchar_t *DEFAULT_RELAY_ADDRESS = WUHAN_RELAY_PRESET.m_address;
-#else
-constexpr const wchar_t *DEFAULT_RELAY_ADDRESS = L"";
-#endif // REMOTE_DESK_PUBLIC_BETA
-
-const wchar_t *PublicBetaDefaultKey(const RDConnectionSettings &settings)
-{
-#ifdef REMOTE_DESK_PUBLIC_BETA
-	if (settings.m_address == WUHAN_RELAY_PRESET.m_address && CompareStringOrdinal(settings.m_fingerprint.c_str(), -1,
-		WUHAN_RELAY_PRESET.m_defaultFingerprint, -1, TRUE) == CSTR_EQUAL)
-		return REMOTE_DESK_PUBLIC_BETA_API_KEY;
-#else
-	(void)settings;
-#endif // REMOTE_DESK_PUBLIC_BETA
-	return L"";
-}
-
 const wchar_t *PreferencesPath(bool host)
 {
 	return host ? L"Software\\RemoteDesk\\Host" : L"Software\\RemoteDesk\\Controller";
@@ -59,13 +41,11 @@ bool SaveEnabled(bool host, const wchar_t *name, bool enabled)
 		REG_DWORD, &value, sizeof(value)) == ERROR_SUCCESS;
 }
 
-std::wstring LoadText(const wchar_t *path, const wchar_t *name, const wchar_t *defaultValue = L"")
+std::wstring LoadText(const wchar_t *path, const wchar_t *name)
 {
 	wchar_t value[513]{};
 	DWORD bytes = sizeof(value);
 	const auto result = RegGetValueW(HKEY_CURRENT_USER, path, name, RRF_RT_REG_SZ, nullptr, value, &bytes);
-	if (result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND)
-		return defaultValue;
 	return result == ERROR_SUCCESS ? value : L"";
 }
 
@@ -102,20 +82,29 @@ std::wstring RelayPresetPath(const RDRelayPreset &preset)
 	return std::wstring(L"Software\\RemoteDesk\\RelayPresets\\") + preset.m_id;
 }
 
-RDConnectionSettings LoadSettings(const wchar_t *path, bool transportEnabled, const wchar_t *defaultAddress = L"")
+RDTransportPreference LoadTransport(const wchar_t *path)
+{
+	const auto transport = LoadText(path, L"Transport");
+	if (transport == L"tcp")
+		return RDTransportPreference::Tcp;
+	return transport == L"kcp" ? RDTransportPreference::Kcp : RDTransportPreference::Automatic;
+}
+
+const wchar_t *TransportValue(RDTransportPreference transport)
+{
+	if (transport == RDTransportPreference::Tcp)
+		return L"tcp";
+	return transport == RDTransportPreference::Kcp ? L"kcp" : L"auto";
+}
+
+RDConnectionSettings LoadSettings(const wchar_t *path, bool transportEnabled)
 {
 	RDConnectionSettings settings;
-	settings.m_address = LoadText(path, L"RelayAddress", defaultAddress);
+	settings.m_address = LoadText(path, L"RelayAddress");
 	settings.m_fingerprint = LoadText(path, L"TlsSha256");
 	settings.m_apiKey = LoadProtectedKey(path);
 	if (transportEnabled)
-	{
-		const auto transport = LoadText(path, L"Transport");
-		if (transport == L"tcp")
-			settings.m_transport = RDTransportPreference::Tcp;
-		else if (transport == L"kcp")
-			settings.m_transport = RDTransportPreference::Kcp;
-	}
+		settings.m_transport = LoadTransport(path);
 	return settings;
 }
 
@@ -128,7 +117,7 @@ bool SaveSettings(const wchar_t *path, const RDConnectionSettings &settings, boo
 	// Clear the pin first so a partially saved address cannot inherit another server's pin.
 	bool saved = SaveText(key, L"TlsSha256", L"");
 	saved = saved && SaveText(key, L"RelayAddress", settings.m_address);
-	if (settings.m_apiKey.empty() || settings.m_apiKey == PublicBetaDefaultKey(settings))
+	if (settings.m_apiKey.empty())
 	{
 		const auto result = RegDeleteValueW(key, L"ApiKey");
 		saved = saved && (result == ERROR_SUCCESS || result == ERROR_FILE_NOT_FOUND);
@@ -152,14 +141,7 @@ bool SaveSettings(const wchar_t *path, const RDConnectionSettings &settings, boo
 		DefaultRelayFingerprint(settings.m_address), -1, TRUE) == CSTR_EQUAL;
 	saved = saved && SaveText(key, L"TlsSha256", usesDefault ? L"" : settings.m_fingerprint);
 	if (transportEnabled)
-	{
-		const wchar_t *transport = L"auto";
-		if (settings.m_transport == RDTransportPreference::Tcp)
-			transport = L"tcp";
-		else if (settings.m_transport == RDTransportPreference::Kcp)
-			transport = L"kcp";
-		saved = saved && SaveText(key, L"Transport", transport);
-	}
+		saved = saved && SaveText(key, L"Transport", TransportValue(settings.m_transport));
 	RegCloseKey(key);
 	return saved;
 }
@@ -178,7 +160,14 @@ const wchar_t *DefaultRelayFingerprint(std::wstring_view address)
 
 RDConnectionSettings LoadPreferences(bool host)
 {
-	auto settings = LoadSettings(PreferencesPath(host), !host, DEFAULT_RELAY_ADDRESS);
+	if (IS_PUBLIC_BETA)
+	{
+		auto settings = LoadRelayPreset(WUHAN_RELAY_PRESET);
+		if (!host)
+			settings.m_transport = LoadTransport(PreferencesPath(false));
+		return settings;
+	}
+	auto settings = LoadSettings(PreferencesPath(host), !host);
 	for (const auto &preset : RELAY_PRESETS)
 	{
 		if (settings.m_address != preset.m_address)
@@ -206,13 +195,20 @@ RDConnectionSettings LoadPreferences(bool host)
 		settings.m_fingerprint = overrideFingerprint;
 	if (settings.m_fingerprint.empty())
 		settings.m_fingerprint = DefaultRelayFingerprint(settings.m_address);
-	if (settings.m_apiKey.empty())
-		settings.m_apiKey = PublicBetaDefaultKey(settings);
 	return settings;
 }
 
 bool SavePreferences(bool host, const RDConnectionSettings &settings)
 {
+	if (IS_PUBLIC_BETA)
+	{
+		if (host)
+			return true;
+		const auto *transport = TransportValue(settings.m_transport);
+		const auto bytes = static_cast<DWORD>((wcslen(transport) + 1) * sizeof(wchar_t));
+		return RegSetKeyValueW(HKEY_CURRENT_USER, PreferencesPath(false), L"Transport", REG_SZ, transport, bytes)
+			== ERROR_SUCCESS;
+	}
 	return SaveSettings(PreferencesPath(host), settings, !host);
 }
 
@@ -260,12 +256,14 @@ bool SaveCustomRelay(bool host, const RDConnectionSettings &settings)
 
 RDConnectionSettings LoadRelayPreset(const RDRelayPreset &preset)
 {
+#ifdef REMOTE_DESK_PUBLIC_BETA
+	if (preset.m_address == WUHAN_RELAY_PRESET.m_address)
+		return {WUHAN_RELAY_PRESET.m_address, REMOTE_DESK_PUBLIC_BETA_API_KEY, WUHAN_RELAY_PRESET.m_defaultFingerprint};
+#endif // REMOTE_DESK_PUBLIC_BETA
 	auto settings = LoadSettings(RelayPresetPath(preset).c_str(), false);
 	settings.m_address = preset.m_address;
 	if (settings.m_fingerprint.empty())
 		settings.m_fingerprint = preset.m_defaultFingerprint;
-	if (settings.m_apiKey.empty())
-		settings.m_apiKey = PublicBetaDefaultKey(settings);
 	return settings;
 }
 

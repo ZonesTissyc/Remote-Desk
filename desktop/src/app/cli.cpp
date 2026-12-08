@@ -302,6 +302,9 @@ const char *TransportName(RDTransportPreference value)
 	return value == RDTransportPreference::Kcp ? "kcp" : "auto";
 }
 
+constexpr const char *SET_RELAY_USAGE = IS_PUBLIC_BETA ? "config set --transport auto|tcp|kcp"
+	: "config set --relay HOST:PORT --key-stdin [--fingerprint SHA256] [--transport auto|tcp|kcp]";
+
 int Configure(const std::vector<std::wstring> &args)
 {
 	if (args.size() == 2 && args[0] == L"direct" && (args[1] == L"on" || args[1] == L"off"))
@@ -312,8 +315,7 @@ int Configure(const std::vector<std::wstring> &args)
 		return 0;
 	}
 	if (args.empty() || (args[0] != L"set" && args[0] != L"show"))
-		return ReportError("usage: config show | config direct on|off | config set --relay HOST:PORT --key-stdin"
-			" [--fingerprint SHA256] [--transport auto|tcp|kcp]");
+		return ReportError(std::string("usage: config show | config direct on|off | ") + SET_RELAY_USAGE);
 	auto settings = LoadPreferences(false);
 	if (args[0] == L"show" && args.size() == 1)
 	{
@@ -331,6 +333,8 @@ int Configure(const std::vector<std::wstring> &args)
 	for (size_t index = 1; index < args.size(); ++index)
 	{
 		const auto &option = args[index];
+		if (IS_PUBLIC_BETA && option != L"--transport")
+			return ReportError("public_beta_relay_locked");
 		if (option == L"--key-stdin")
 		{
 			readKey = true;
@@ -389,8 +393,8 @@ int Configure(const std::vector<std::wstring> &args)
 	const auto preset = std::find_if(RELAY_PRESETS.begin(), RELAY_PRESETS.end(), [&settings](const auto &candidate) {
 		return settings.m_address == candidate.m_address;
 	});
-	const bool savedRelay = preset == RELAY_PRESETS.end() ? SaveCustomRelay(false, settings)
-		: SaveRelayPreset(*preset, settings);
+	const bool savedRelay = IS_PUBLIC_BETA || (preset == RELAY_PRESETS.end() ? SaveCustomRelay(false, settings)
+		: SaveRelayPreset(*preset, settings));
 	if (!savedRelay || !SavePreferences(false, settings))
 		return ReportError("config_save_failed");
 	WriteCli(false, "{\"saved\":true}\n");
@@ -651,9 +655,8 @@ int RunCli(const std::vector<std::wstring> &args)
 {
 	if (args.empty() || args[0] == L"help" || args[0] == L"--help")
 	{
-		WriteCli(false, "RemoteDesk commands:\n"
-			"  config show | config test | config direct on|off | config set --relay HOST:PORT --key-stdin"
-			" [--fingerprint SHA256] [--transport auto|tcp|kcp]\n"
+		WriteCli(false, std::string("RemoteDesk commands:\n  config show | config test | config direct on|off | ")
+			+ SET_RELAY_USAGE + "\n"
 			"  connect PAIRING_CODE | status SESSION | disconnect SESSION\n"
 			"  display SESSION | click SESSION X Y\n"
 			"  file-send SESSION PATH [--to-desktop] | file-receive SESSION PATH\n"
