@@ -61,3 +61,6 @@ set_target_properties(RemoteDeskPublicBeta PROPERTIES EXCLUDE_FROM_ALL TRUE OUTP
 set_target_properties(RemoteDeskHostPublicBeta PROPERTIES EXCLUDE_FROM_ALL TRUE OUTPUT_NAME "RemoteDeskHost-公测")
 target_compile_definitions(RemoteDeskPublicBeta PRIVATE REMOTE_DESK_PUBLIC_BETA)
 target_compile_definitions(RemoteDeskHostPublicBeta PRIVATE REMOTE_DESK_PUBLIC_BETA REMOTE_DESK_HOST)
+foreach(target RemoteDeskPublicBeta RemoteDeskHostPublicBeta)
+    target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+endforeach()

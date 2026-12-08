@@ -7,6 +7,10 @@
 
 #include <wincrypt.h>
 
+#ifdef REMOTE_DESK_PUBLIC_BETA
+#include "public-beta-credentials.h"
+#endif // REMOTE_DESK_PUBLIC_BETA
+
 namespace rd
 {
 namespace
@@ -21,6 +25,18 @@ constexpr const wchar_t *DEFAULT_RELAY_ADDRESS = WUHAN_RELAY_PRESET.m_address;
 #else
 constexpr const wchar_t *DEFAULT_RELAY_ADDRESS = L"";
 #endif // REMOTE_DESK_PUBLIC_BETA
+
+const wchar_t *PublicBetaDefaultKey(const RDConnectionSettings &settings)
+{
+#ifdef REMOTE_DESK_PUBLIC_BETA
+	if (settings.m_address == WUHAN_RELAY_PRESET.m_address && CompareStringOrdinal(settings.m_fingerprint.c_str(), -1,
+		WUHAN_RELAY_PRESET.m_defaultFingerprint, -1, TRUE) == CSTR_EQUAL)
+		return REMOTE_DESK_PUBLIC_BETA_API_KEY;
+#else
+	(void)settings;
+#endif // REMOTE_DESK_PUBLIC_BETA
+	return L"";
+}
 
 const wchar_t *PreferencesPath(bool host)
 {
@@ -112,7 +128,7 @@ bool SaveSettings(const wchar_t *path, const RDConnectionSettings &settings, boo
 	// Clear the pin first so a partially saved address cannot inherit another server's pin.
 	bool saved = SaveText(key, L"TlsSha256", L"");
 	saved = saved && SaveText(key, L"RelayAddress", settings.m_address);
-	if (settings.m_apiKey.empty())
+	if (settings.m_apiKey.empty() || settings.m_apiKey == PublicBetaDefaultKey(settings))
 	{
 		const auto result = RegDeleteValueW(key, L"ApiKey");
 		saved = saved && (result == ERROR_SUCCESS || result == ERROR_FILE_NOT_FOUND);
@@ -190,6 +206,8 @@ RDConnectionSettings LoadPreferences(bool host)
 		settings.m_fingerprint = overrideFingerprint;
 	if (settings.m_fingerprint.empty())
 		settings.m_fingerprint = DefaultRelayFingerprint(settings.m_address);
+	if (settings.m_apiKey.empty())
+		settings.m_apiKey = PublicBetaDefaultKey(settings);
 	return settings;
 }
 
@@ -246,6 +264,8 @@ RDConnectionSettings LoadRelayPreset(const RDRelayPreset &preset)
 	settings.m_address = preset.m_address;
 	if (settings.m_fingerprint.empty())
 		settings.m_fingerprint = preset.m_defaultFingerprint;
+	if (settings.m_apiKey.empty())
+		settings.m_apiKey = PublicBetaDefaultKey(settings);
 	return settings;
 }
 
