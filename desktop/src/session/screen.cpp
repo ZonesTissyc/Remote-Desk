@@ -817,11 +817,8 @@ void RDScreenViewer::updateFullscreenBanner()
 	if (reveal && (m_bannerProgress == 0 || now >= m_nextLatencyRead))
 	{
 		const auto latency = m_readLatency ? m_readLatency() : 0;
-		wchar_t label[24]{};
-		const auto instance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(m_frame, GWLP_HINSTANCE));
-		LoadStringW(instance, RID_VIEWER_RELAY_LATENCY, label, ARRAYSIZE(label));
 		const auto value = latency ? std::to_wstring(latency) + L" ms" : L"\u2014";
-		const auto status = std::wstring(label) + L" " + value + L"   |   " + m_protocol;
+		const auto status = m_protocol + L"   |   " + value;
 		SetWindowTextW(m_fullscreenStatus, status.c_str());
 		m_nextLatencyRead = now + 1000;
 	}

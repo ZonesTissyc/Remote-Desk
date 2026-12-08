@@ -21,6 +21,7 @@ constexpr UINT TRANSPORT_EVENT = WM_APP + 2;
 enum class RDTransportState
 {
 	Registered,
+	TryingDirect,
 	ViewerReady,
 	CertificateConfirmation,
 	Failed,
@@ -33,6 +34,7 @@ struct RDTransportEvent
 	unsigned int m_generation = 0;
 	std::wstring m_value;
 	RDTransport m_transport = RDTransport::Tcp;
+	bool m_direct = false;
 };
 
 enum class RDTransportPreference
@@ -69,8 +71,11 @@ private:
 	std::shared_ptr<RDTlsStream> createRelay(RDTransport transport, std::wstring &error);
 	bool joinRelay(const std::wstring &pairingCode, std::shared_ptr<RDTlsStream> &relay,
 		std::string &response, RDTransport &transport, std::wstring &error);
+	std::shared_ptr<RDTlsStream> tryDirect(const std::wstring &pairingCode, std::shared_ptr<RDTlsStream> &guard,
+		std::string &invitation);
 	void reportRelayFailure(RDTransport transport, const std::wstring &error);
-	void post(RDTransportState state, const std::wstring &value = {}, RDTransport transport = RDTransport::Tcp);
+	void post(RDTransportState state, const std::wstring &value = {}, RDTransport transport = RDTransport::Tcp,
+		bool direct = false);
 
 	HWND m_window = nullptr;
 	unsigned int m_generation = 0;
@@ -80,6 +85,7 @@ private:
 	std::mutex m_mutex;
 	std::condition_variable m_notify;
 	std::shared_ptr<RDTlsStream> m_relay;
+	std::shared_ptr<RDTlsStream> m_direct;
 	std::shared_ptr<RDSocket> m_local;
 };
 

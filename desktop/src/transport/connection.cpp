@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <sstream>
+#include <ws2tcpip.h>
 
 #include "session/screen.h"
 
@@ -43,6 +45,29 @@ void Bridge(RDTlsStream &relay, RDSocket &local)
 	downstream.join();
 }
 
+void BridgeDirect(RDTlsStream &guard, RDTlsStream &direct, RDSocket &local)
+{
+	std::thread watch([&] {
+		char unused = 0;
+		guard.read(&unused, 1);
+		direct.cancel();
+		local.cancel();
+	});
+	Bridge(direct, local);
+	guard.cancel();
+	watch.join();
+}
+
+bool SameTicket(std::string_view left, std::string_view right)
+{
+	if (left.size() != right.size())
+		return false;
+	unsigned int differences = 0;
+	for (size_t index = 0; index < left.size(); ++index)
+		differences |= static_cast<unsigned char>(left[index]) ^ static_cast<unsigned char>(right[index]);
+	return differences == 0;
+}
+
 bool StartsWith(const std::string &message, const char *prefix)
 {
 	return message.rfind(prefix, 0) == 0;
@@ -66,10 +91,15 @@ public:
 	}
 
 	void launch(const RDConnectionSettings &settings, const std::string &offer, const std::wstring &listenAddress,
-		unsigned short port)
+		unsigned short port, const RDDirectIdentity &identity)
 	{
-		m_thread = std::thread([this, settings, offer, listenAddress, port] {
-			run(settings, offer, listenAddress, port);
+		m_thread = std::thread([this, settings, offer, listenAddress, port, &identity] {
+			const auto marker = offer.find(" DIRECT ");
+			if (marker == std::string::npos)
+				run(settings, offer, listenAddress, port);
+			else
+				runDirect(settings, offer.substr(0, marker), offer.substr(marker + 8), listenAddress, port, identity);
+			cancel();
 			m_done.store(true);
 		});
 	}
@@ -80,6 +110,8 @@ public:
 		m_cancelled = true;
 		if (m_relay)
 			m_relay->cancel();
+		if (m_direct)
+			m_direct->cancel();
 		if (m_local)
 			m_local->cancel();
 	}
@@ -90,6 +122,72 @@ public:
 	}
 
 private:
+	void runDirect(const RDConnectionSettings &settings, const std::string &token, const std::string &ticket,
+		const std::wstring &listenAddress, unsigned short port, const RDDirectIdentity &identity)
+	{
+		RDSocket listener;
+		unsigned short directPort = 0;
+		std::wstring error;
+		auto guard = std::make_shared<RDTlsStream>();
+		if (ticket.empty() || !listener.listenDirect(directPort)
+			|| !guard->connectTo(settings.m_address, settings.m_fingerprint, error, 1800))
+			return;
+		{
+			std::lock_guard<std::mutex> lock(m_mutex);
+			if (m_cancelled.load())
+				return;
+			m_relay = guard;
+		}
+		guard->setReadTimeout(1800);
+		std::string line;
+		if (!guard->writeLine("RD1 ATTACH " + token + " DIRECT " + std::to_string(directPort))
+			|| !guard->readLine(line) || line != "OK")
+			return;
+		guard->setReadTimeout(0);
+		std::thread watch([&] {
+			char unused = 0;
+			guard->read(&unused, 1);
+			cancel();
+		});
+		acceptDirectPeer(listener, ticket, listenAddress, port, identity);
+		guard->cancel();
+		watch.join();
+	}
+
+	void acceptDirectPeer(RDSocket &listener, const std::string &ticket, const std::wstring &listenAddress,
+		unsigned short port, const RDDirectIdentity &identity)
+	{
+		auto direct = std::make_shared<RDTlsStream>();
+		if (!direct->acceptTcp(listener, m_cancelled))
+			return;
+		listener.close();
+		{
+			std::lock_guard<std::mutex> lock(m_mutex);
+			if (m_cancelled.load())
+				return;
+			m_direct = direct;
+		}
+		std::string line;
+		if (!direct->authenticateDirect(identity))
+			return;
+		direct->setReadTimeout(1500);
+		if (!direct->readLine(line) || !SameTicket(line, "RD1 PEER " + ticket))
+			return;
+		auto local = std::make_shared<RDSocket>();
+		if (!local->connectTo(listenAddress, port, 1000))
+			return;
+		{
+			std::lock_guard<std::mutex> lock(m_mutex);
+			if (m_cancelled.load())
+				return;
+			m_local = local;
+		}
+		if (!direct->writeLine("OK"))
+			return;
+		direct->setDataTimeout();
+		Bridge(*direct, *local);
+	}
+
 	void run(const RDConnectionSettings &settings, const std::string &offer, const std::wstring &listenAddress,
 		unsigned short port)
 	{
@@ -119,9 +217,10 @@ private:
 
 	std::thread m_thread;
 	std::mutex m_mutex;
-	bool m_cancelled = false;
+	std::atomic<bool> m_cancelled{false};
 	std::atomic<bool> m_done{false};
 	std::shared_ptr<RDTlsStream> m_relay;
+	std::shared_ptr<RDTlsStream> m_direct;
 	std::shared_ptr<RDSocket> m_local;
 };
 
@@ -155,7 +254,7 @@ unsigned long RDConnection::relayLatencyMilliseconds()
 	std::shared_ptr<RDTlsStream> relay;
 	{
 		std::lock_guard<std::mutex> guard(m_mutex);
-		relay = m_relay;
+		relay = m_direct ? m_direct : m_relay;
 	}
 	return relay ? relay->relayLatencyMilliseconds() : 0;
 }
@@ -163,25 +262,29 @@ unsigned long RDConnection::relayLatencyMilliseconds()
 void RDConnection::cancel()
 {
 	std::shared_ptr<RDTlsStream> relay;
+	std::shared_ptr<RDTlsStream> direct;
 	std::shared_ptr<RDSocket> local;
 	{
 		std::lock_guard<std::mutex> guard(m_mutex);
 		m_cancelled.store(true);
 		relay = m_relay;
+		direct = m_direct;
 		local = m_local;
 	}
 	if (relay)
 	{
-		if (local)
+		if (local && !direct)
 			relay->endData();
 		relay->cancel();
 	}
+	if (direct)
+		direct->cancel();
 	if (local)
 		local->cancel();
 	m_notify.notify_all();
 }
 
-void RDConnection::post(RDTransportState state, const std::wstring &value, RDTransport transport)
+void RDConnection::post(RDTransportState state, const std::wstring &value, RDTransport transport, bool direct)
 {
 	if (m_cancelled.load())
 		return;
@@ -190,6 +293,7 @@ void RDConnection::post(RDTransportState state, const std::wstring &value, RDTra
 	event->m_generation = m_generation;
 	event->m_value = value;
 	event->m_transport = transport;
+	event->m_direct = direct;
 	if (PostMessageW(m_window, TRANSPORT_EVENT, 0, reinterpret_cast<LPARAM>(event.get())))
 		event.release();
 }
@@ -250,6 +354,11 @@ void RDConnection::runSharer(const std::wstring &invitation, const std::wstring 
 	}
 	const auto registration = "RD1 REGISTER " + ToUtf8(m_settings.m_apiKey) + " "
 		+ EncodeField(ToUtf8(host)) + " " + EncodeField(ToUtf8(invitation));
+	RDDirectIdentity identity;
+	IN_ADDR address{};
+	std::wstring pin;
+	if (InetPtonW(AF_INET, listenAddress.c_str(), &address) == 1 && identity.create())
+		pin = identity.fingerprint();
 	std::wstring error;
 	auto relay = createRelay(RDTransport::Tcp, error);
 	if (!relay)
@@ -259,7 +368,12 @@ void RDConnection::runSharer(const std::wstring &invitation, const std::wstring 
 	}
 	std::string response;
 	relay->setReadTimeout(15000);
-	bool registered = relay->writeLine(registration + " KCP") && relay->readLine(response);
+	const auto registerWith = [&](const std::string &suffix) {
+		response.clear();
+		relay->setReadTimeout(15000);
+		return relay->writeLine(registration + suffix) && relay->readLine(response);
+	};
+	bool registered = registerWith(pin.empty() ? " KCP" : " KCP DIRECT " + ToUtf8(listenAddress) + " " + ToUtf8(pin));
 	if (registered && response == "ERR protocol")
 	{
 		relay = createRelay(RDTransport::Tcp, error);
@@ -268,9 +382,12 @@ void RDConnection::runSharer(const std::wstring &invitation, const std::wstring 
 			reportRelayFailure(RDTransport::Tcp, error);
 			return;
 		}
-		response.clear();
-		relay->setReadTimeout(15000);
-		registered = relay->writeLine(registration) && relay->readLine(response);
+		registered = registerWith(pin.empty() ? "" : " KCP");
+		if (!pin.empty() && registered && response == "ERR protocol")
+		{
+			relay = createRelay(RDTransport::Tcp, error);
+			registered = relay && registerWith("");
+		}
 	}
 	if (!registered || !StartsWith(response, "OK "))
 	{
@@ -289,7 +406,7 @@ void RDConnection::runSharer(const std::wstring &invitation, const std::wstring 
 			return viewer->isDone();
 		}), viewers.end());
 		auto viewer = std::make_unique<RDAttachment>();
-		viewer->launch(m_settings, response.substr(6), listenAddress, port);
+		viewer->launch(m_settings, response.substr(6), listenAddress, port, identity);
 		viewers.push_back(std::move(viewer));
 	}
 	post(RDTransportState::Ended);
@@ -297,6 +414,54 @@ void RDConnection::runSharer(const std::wstring &invitation, const std::wstring 
 	for (const auto &viewer : viewers)
 		viewer->cancel();
 	keepAlive.join();
+}
+
+std::shared_ptr<RDTlsStream> RDConnection::tryDirect(const std::wstring &pairingCode,
+	std::shared_ptr<RDTlsStream> &guard, std::string &invitation)
+{
+	std::wstring error;
+	auto control = createRelay(RDTransport::Tcp, error);
+	if (!control)
+		return nullptr;
+	control->setReadTimeout(2600);
+	std::string response;
+	if (!control->writeLine("RD1 JOIN " + ToUtf8(m_settings.m_apiKey) + " " + ToUtf8(pairingCode) + " DIRECT")
+		|| !control->readLine(response) || !StartsWith(response, "DIRECT "))
+	{
+		control->cancel();
+		return nullptr;
+	}
+	std::istringstream fields(response.substr(7));
+	std::array<std::string, 2> addresses;
+	std::string pin;
+	std::string ticket;
+	if (fields >> invitation >> addresses[0] >> addresses[1] >> pin >> ticket && pin.size() == 64)
+	{
+		for (const auto &address : addresses)
+		{
+			if (address == "-" || m_cancelled.load())
+				continue;
+			auto direct = std::make_shared<RDTlsStream>();
+			if (!direct->connectTo(FromUtf8(address), FromUtf8(pin), error, 850))
+				continue;
+			direct->setReadTimeout(1100);
+			if (!direct->writeLine("RD1 PEER " + ticket) || !direct->readLine(response) || response != "OK")
+				continue;
+			if (!control->writeLine("READY"))
+				break;
+			control->setReadTimeout(0);
+			{
+				std::lock_guard<std::mutex> lock(m_mutex);
+				if (m_cancelled.load())
+					break;
+				m_direct = direct;
+			}
+			guard = control;
+			return direct;
+		}
+	}
+	control->cancel();
+	return nullptr;
 }
 
 bool RDConnection::joinRelay(const std::wstring &pairingCode, std::shared_ptr<RDTlsStream> &relay,
@@ -356,19 +521,24 @@ void RDConnection::runViewer(const std::wstring &pairingCode)
 	std::string response;
 	std::wstring error;
 	RDTransport transport = RDTransport::Tcp;
-	if (!joinRelay(pairingCode, relay, response, transport, error))
+	std::string encodedInvitation;
+	post(RDTransportState::TryingDirect);
+	auto direct = tryDirect(pairingCode, relay, encodedInvitation);
+	if (!direct && !joinRelay(pairingCode, relay, response, transport, error))
 	{
 		reportRelayFailure(transport, error.empty() ? RemoteError(response) : error);
 		return;
 	}
-	const auto invitation = RedirectInvitation(FromUtf8(DecodeField(response.substr(3))), port);
+	if (!direct)
+		encodedInvitation = response.substr(3);
+	const auto invitation = RedirectInvitation(FromUtf8(DecodeField(encodedInvitation)), port);
 	if (invitation.empty())
 	{
 		post(RDTransportState::Failed, L"invitation");
 		return;
 	}
-	relay->setDataTimeout();
-	post(RDTransportState::ViewerReady, invitation, transport);
+	(direct ? direct : relay)->setDataTimeout();
+	post(RDTransportState::ViewerReady, invitation, transport, direct != nullptr);
 	auto local = std::make_shared<RDSocket>();
 	if (!listener.acceptOne(m_cancelled, *local))
 	{
@@ -381,7 +551,10 @@ void RDConnection::runViewer(const std::wstring &pairingCode)
 			return;
 		m_local = local;
 	}
-	Bridge(*relay, *local);
+	if (direct)
+		BridgeDirect(*relay, *direct, *local);
+	else
+		Bridge(*relay, *local);
 	post(RDTransportState::Ended);
 }
 

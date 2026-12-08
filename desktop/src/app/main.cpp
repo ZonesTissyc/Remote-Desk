@@ -475,6 +475,7 @@ private:
 	std::unique_ptr<rd::RDScreenHost> m_sharer;
 	std::unique_ptr<rd::RDScreenViewer> m_viewer;
 	std::wstring m_viewerConnectionDetails;
+	bool m_directConnection = false;
 };
 
 int RDApplication::pixels(int value) const
@@ -896,6 +897,7 @@ void RDApplication::stop()
 	m_peerDesktopDrop = false;
 	m_registeredFileDrop = false;
 	m_remoteActions = false;
+	m_directConnection = false;
 	if (!IS_HOST)
 		m_allowRemoteExecution = true;
 	m_cliReceivePath.clear();
@@ -974,6 +976,9 @@ void RDApplication::receiveTransport(LPARAM lParam)
 		return;
 	switch (event->m_state)
 	{
+	case rd::RDTransportState::TryingDirect:
+		showFeedback(Text(RID_TRYING_DIRECT));
+		break;
 	case rd::RDTransportState::Registered:
 		m_sessionCode = event->m_value;
 		SetWindowTextW(m_code, FormatPairingCode(m_sessionCode).c_str());
@@ -984,8 +989,11 @@ void RDApplication::receiveTransport(LPARAM lParam)
 	case rd::RDTransportState::ViewerReady:
 	{
 		const wchar_t *protocol = event->m_transport == rd::RDTransport::Kcp ? L"KCP (UDP)" : L"TCP";
-		m_viewerConnectionDetails = std::wstring(L"   |   ") + protocol + L"   |   "
-			+ Text(RID_VIEWER_RELAY) + L" " + m_settings.m_address;
+		m_directConnection = event->m_direct;
+		const auto route = Text(m_directConnection ? RID_VIEWER_DIRECT : RID_VIEWER_RELAY);
+		m_viewerConnectionDetails = L"   |   " + route + L" · " + protocol;
+		if (!m_directConnection)
+			m_viewerConnectionDetails += L"   |   " + m_settings.m_address;
 		m_viewer = std::make_unique<rd::RDScreenViewer>();
 		m_viewer->setSessionReceiver([this](std::wstring_view data) { postSession(data); });
 		const HRESULT result = m_viewer->open(m_window, m_instance, Text(RID_VIEWER_TITLE), event->m_value,
@@ -1004,7 +1012,8 @@ void RDApplication::receiveTransport(LPARAM lParam)
 					return generation == m_generation && canDropFile()
 						&& sendFile(path, rd::RDFileDestination::Desktop);
 				});
-			m_viewer->setFullscreenStatus(event->m_transport == rd::RDTransport::Kcp ? L"KCP" : L"TCP", [this] {
+			const auto shortProtocol = event->m_transport == rd::RDTransport::Kcp ? L"KCP" : L"TCP";
+			m_viewer->setFullscreenStatus(route + L" · " + shortProtocol, [this] {
 				return m_connection ? m_connection->relayLatencyMilliseconds() : 0;
 			});
 			showFeedback(Text(RID_OPENING));
@@ -1335,6 +1344,7 @@ std::string RDApplication::cliStatus() const
 		+ rd::JsonString(state) + ",\"canControl\":" + (m_sessionReady ? "true" : "false")
 		+ ",\"remoteActions\":" + (m_remoteActions ? "true" : "false")
 		+ ",\"remoteExecution\":" + (m_remoteActions && m_allowRemoteExecution ? "true" : "false")
+		+ ",\"route\":" + (m_active ? rd::JsonString(m_directConnection ? "direct" : "relay") : "null")
 		+ ",\"detail\":" + rd::JsonString(m_cliFailure) + "}";
 }
 
