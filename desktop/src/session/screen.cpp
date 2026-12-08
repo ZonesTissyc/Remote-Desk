@@ -860,7 +860,7 @@ void RDScreenViewer::layout()
 		}
 		MoveWindow(m_control, (width - viewWidth) / 2, top + (availableHeight - viewHeight) / 2,
 			viewWidth, viewHeight, TRUE);
-		const double scale = !m_fullscreen && m_remoteSize.cx > 0 && m_remoteSize.cy > 0
+		const double scale = m_remoteSize.cx > 0 && m_remoteSize.cy > 0
 			? std::min(static_cast<double>(viewWidth) / m_remoteSize.cx,
 				static_cast<double>(viewHeight) / m_remoteSize.cy) : 1.0;
 		updateCursor(scale);
