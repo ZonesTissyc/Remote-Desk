@@ -6,6 +6,8 @@ STRINGTABLE
 BEGIN
     RID_REMOTE_TERMINAL      "远程终端"
     RID_ALLOW_REMOTE_EXECUTION "允许远程代码执行"
+    RID_SHARE_CLIPBOARD     "共享剪贴板"
+    RID_ALLOW_DIRECT        "允许尝试直连"
     RID_TERMINAL_OPEN_FAILED "无法打开远程终端。"
     RID_REMOTE_TERMINAL_DISABLED "被控端已禁用终端"
     RID_CONTROLLER_TITLE    "远程桌面 - 主控端"
@@ -48,7 +50,7 @@ BEGIN
     RID_COPY                "复制配对码"
     RID_COPIED              "已复制"
     RID_CODE_PENDING        "开启共享后生成配对码"
-    RID_HOST_PERMISSIONS    "主控权限"
+    RID_HOST_PERMISSIONS    "共享选项"
     RID_INVALID_FORMAT      "请输入 8 位数字配对码。"
     RID_SCREEN_FAILED       "Windows 桌面共享失败"
     RID_CONFIG_BAD_KEY      "API Key 不能包含空格或换行。"

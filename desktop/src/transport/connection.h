@@ -55,7 +55,7 @@ struct RDConnectionSettings
 class RDConnection
 {
 public:
-	RDConnection(HWND window, unsigned int generation, const RDConnectionSettings &settings);
+	RDConnection(HWND window, unsigned int generation, const RDConnectionSettings &settings, bool allowDirect);
 	~RDConnection();
 	void registerShare(const std::wstring &invitation, const std::wstring &listenAddress, unsigned short port);
 	void joinShare(const std::wstring &pairingCode);
@@ -80,6 +80,7 @@ private:
 	HWND m_window = nullptr;
 	unsigned int m_generation = 0;
 	RDConnectionSettings m_settings;
+	const bool m_allowDirect;
 	std::thread m_worker;
 	std::atomic<bool> m_cancelled{false};
 	std::mutex m_mutex;

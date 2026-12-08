@@ -13,10 +13,28 @@ namespace
 {
 
 constexpr wchar_t REMOTE_EXECUTION_VALUE[] = L"AllowRemoteExecution";
+constexpr wchar_t CLIPBOARD_VALUE[] = L"ShareClipboard";
+constexpr wchar_t DIRECT_VALUE[] = L"AllowDirect";
 
 const wchar_t *PreferencesPath(bool host)
 {
 	return host ? L"Software\\RemoteDesk\\Host" : L"Software\\RemoteDesk\\Controller";
+}
+
+bool LoadEnabled(bool host, const wchar_t *name)
+{
+	DWORD value = 0;
+	DWORD size = sizeof(value);
+	const auto result = RegGetValueW(HKEY_CURRENT_USER, PreferencesPath(host), name,
+		RRF_RT_REG_DWORD, nullptr, &value, &size);
+	return result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND || (result == ERROR_SUCCESS && value == 1);
+}
+
+bool SaveEnabled(bool host, const wchar_t *name, bool enabled)
+{
+	const DWORD value = enabled ? 1 : 0;
+	return RegSetKeyValueW(HKEY_CURRENT_USER, PreferencesPath(host), name,
+		REG_DWORD, &value, sizeof(value)) == ERROR_SUCCESS;
 }
 
 std::wstring LoadText(const wchar_t *path, const wchar_t *name)
@@ -175,18 +193,32 @@ bool SavePreferences(bool host, const RDConnectionSettings &settings)
 
 bool LoadRemoteExecutionAllowed()
 {
-	DWORD value = 0;
-	DWORD size = sizeof(value);
-	const auto result = RegGetValueW(HKEY_CURRENT_USER, PreferencesPath(true), REMOTE_EXECUTION_VALUE,
-		RRF_RT_REG_DWORD, nullptr, &value, &size);
-	return result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND || (result == ERROR_SUCCESS && value == 1);
+	return LoadEnabled(true, REMOTE_EXECUTION_VALUE);
 }
 
 bool SaveRemoteExecutionAllowed(bool allowed)
 {
-	const DWORD value = allowed ? 1 : 0;
-	return RegSetKeyValueW(HKEY_CURRENT_USER, PreferencesPath(true), REMOTE_EXECUTION_VALUE,
-		REG_DWORD, &value, sizeof(value)) == ERROR_SUCCESS;
+	return SaveEnabled(true, REMOTE_EXECUTION_VALUE, allowed);
+}
+
+bool LoadClipboardSharing()
+{
+	return LoadEnabled(true, CLIPBOARD_VALUE);
+}
+
+bool SaveClipboardSharing(bool enabled)
+{
+	return SaveEnabled(true, CLIPBOARD_VALUE, enabled);
+}
+
+bool LoadDirectAllowed(bool host)
+{
+	return LoadEnabled(host, DIRECT_VALUE);
+}
+
+bool SaveDirectAllowed(bool host, bool allowed)
+{
+	return SaveEnabled(host, DIRECT_VALUE, allowed);
 }
 
 RDConnectionSettings LoadCustomRelay(bool host)

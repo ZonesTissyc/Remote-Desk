@@ -174,7 +174,7 @@ private:
 		unsigned short directPort = 0;
 		std::wstring error;
 		auto guard = std::make_shared<RDTlsStream>();
-		if (ticket.empty() || !listener.listenDirect(directPort)
+		if (!identity.certificate() || ticket.empty() || !listener.listenDirect(directPort)
 			|| !guard->connectTo(settings.m_address, settings.m_fingerprint, error, 1800))
 			return;
 		{
@@ -281,8 +281,8 @@ private:
 
 } // namespace
 
-RDConnection::RDConnection(HWND window, unsigned int generation, const RDConnectionSettings &settings)
-	: m_window(window), m_generation(generation), m_settings(settings)
+RDConnection::RDConnection(HWND window, unsigned int generation, const RDConnectionSettings &settings, bool allowDirect)
+	: m_window(window), m_generation(generation), m_settings(settings), m_allowDirect(allowDirect)
 {
 }
 
@@ -412,7 +412,7 @@ void RDConnection::runSharer(const std::wstring &invitation, const std::wstring 
 	RDDirectIdentity identity;
 	IN_ADDR address{};
 	std::wstring pin;
-	if (InetPtonW(AF_INET, listenAddress.c_str(), &address) == 1 && identity.create())
+	if (m_allowDirect && InetPtonW(AF_INET, listenAddress.c_str(), &address) == 1 && identity.create())
 		pin = identity.fingerprint();
 	std::vector<std::string> registrations;
 	if (!pin.empty())
@@ -592,8 +592,12 @@ void RDConnection::runViewer(const std::wstring &pairingCode)
 	std::wstring error;
 	RDTransport transport = RDTransport::Tcp;
 	std::string encodedInvitation;
-	post(RDTransportState::TryingDirect);
-	auto direct = tryDirect(pairingCode, relay, encodedInvitation);
+	std::shared_ptr<RDTlsStream> direct;
+	if (m_allowDirect)
+	{
+		post(RDTransportState::TryingDirect);
+		direct = tryDirect(pairingCode, relay, encodedInvitation);
+	}
 	if (!direct && !joinRelay(pairingCode, relay, response, transport, error))
 	{
 		reportRelayFailure(transport, error.empty() ? RemoteError(response) : error);

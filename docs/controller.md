@@ -24,7 +24,7 @@
 
 输入中的普通空格、Tab 和连字符会被移除，剩余内容须为 8 位数字。远程桌面开启 SmartSizing，窗口大小变化时画面随窗口缩放。
 
-主控会先尝试与被控端建立 TCP 直连。两端和中转均支持双栈协商时，主控优先尝试 IPv6，再交错尝试 IPv4。直连不可用时自动走中转。主控可在「中转设置 → 高级设置」将中转协议设为「跟随后台」、TCP 或 KCP（UDP）。设置保存后对新连接生效。被控端不支持 KCP 或 UDP 不可达时会尝试中转 TCP。
+首页的「允许尝试直连」默认勾选。两端均勾选时，主控会先尝试与被控端建立 TCP 直连。两端和中转均支持双栈协商时，主控优先尝试 IPv6，再交错尝试 IPv4。任一端关闭直连或直连失败时走中转。主控可在「中转设置 → 高级设置」将中转协议设为「跟随后台」、TCP 或 KCP（UDP）。设置保存后对新连接生效。被控端不支持 KCP 或 UDP 不可达时会尝试中转 TCP。
 
 远程桌面窗口顶部显示「直连 · TCP」「中转 · TCP」或「中转 · KCP（UDP）」。两种连接方式都需要中转在线，以完成配对并维持会话。发送文件使用独立的中转连接。
 
@@ -62,6 +62,7 @@
 | --- | --- |
 | `config set --relay HOST:PORT --key-stdin [--fingerprint SHA256] [--transport auto\|tcp\|kcp]` | 从标准输入读取 API Key 并保存中转配置。省略 `--key-stdin` 时沿用对应中转已存的 Key。 |
 | `config show`、`config test` | 查看有效配置或检测中转连通和鉴权，输出不含 API Key。 |
+| `config direct on`、`config direct off` | 开启或关闭主控端的直连尝试，对新连接生效。`config show` 的 `allowDirect` 字段显示该设置。 |
 | `connect PAIRING_CODE` | 创建后台主控会话并返回 JSON，包含 `session`、连接状态和控制权限。被控端须先开启共享并显示配对码。 |
 | `status SESSION`、`disconnect SESSION` | 查询或结束后台会话。下列命令也使用建连返回的会话 ID。 |
 | `display SESSION`、`click SESSION X Y` | 查询被控共享区域大小，或按该区域左上角为原点的零基像素坐标单击。坐标与本地主控窗口大小无关。 |
