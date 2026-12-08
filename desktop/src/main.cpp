@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstring>
 #include <future>
+#include <functional>
 #include <memory>
 #include <utility>
 
@@ -78,6 +79,7 @@ constexpr UINT_PTR RELAY_CHECK_TIMER = 1;
 constexpr UINT_PTR FILE_PROGRESS_TIMER = 2;
 constexpr UINT_PTR AUTOMATION_TIMER = 3;
 constexpr UINT_PTR COPY_FEEDBACK_TIMER = 4;
+constexpr UINT_PTR BUTTON_SUBCLASS_ID = 1;
 constexpr UINT SESSION_DATA_EVENT = WM_APP + 9;
 constexpr size_t CLIPBOARD_TEXT_LIMIT = 64 * 1024;
 constexpr size_t COMMAND_LIMIT = 8000;
@@ -265,16 +267,31 @@ std::wstring StatusCode(HRESULT result)
 	return status;
 }
 
-LRESULT CALLBACK ButtonHover(HWND window, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR)
+LRESULT CALLBACK ButtonHover(HWND window, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR id, DWORD_PTR hot)
 {
+	if (message == WM_ERASEBKGND)
+		return 1;
+
+	bool over = hot != 0;
 	if (message == WM_MOUSEMOVE)
 	{
-		TRACKMOUSEEVENT event{sizeof(event), TME_LEAVE, window, 0};
-		TrackMouseEvent(&event);
-		InvalidateRect(window, nullptr, FALSE);
+		RECT client{};
+		GetClientRect(window, &client);
+		const POINT mouse{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
+		over = IsWindowEnabled(window) && PtInRect(&client, mouse);
+		if (over && !hot)
+		{
+			TRACKMOUSEEVENT event{sizeof(event), TME_LEAVE, window, 0};
+			over = TrackMouseEvent(&event) != FALSE;
+		}
 	}
-	else if (message == WM_MOUSELEAVE)
+	else if (message == WM_MOUSELEAVE || (message == WM_SHOWWINDOW && !wParam) || (message == WM_ENABLE && !wParam))
 	{
+		over = false;
+	}
+	if (over != (hot != 0))
+	{
+		SetWindowSubclass(window, ButtonHover, id, over);
 		InvalidateRect(window, nullptr, FALSE);
 	}
 	return DefSubclassProc(window, message, wParam, lParam);
@@ -291,6 +308,33 @@ void ConfigureDrawing(Gdiplus::Graphics &graphics, float scale)
 	graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
 	graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
 	graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+}
+
+void PaintBuffered(HDC target, const RECT &area, const std::function<void(HDC)> &paint)
+{
+	const auto width = area.right - area.left;
+	const auto height = area.bottom - area.top;
+	if (width <= 0 || height <= 0)
+		return;
+
+	const auto buffer = CreateCompatibleDC(target);
+	const auto bitmap = buffer ? CreateCompatibleBitmap(target, width, height) : nullptr;
+	const auto previous = bitmap ? SelectObject(buffer, bitmap) : nullptr;
+	if (previous)
+	{
+		SetViewportOrgEx(buffer, -area.left, -area.top, nullptr);
+		paint(buffer);
+		BitBlt(target, area.left, area.top, width, height, buffer, area.left, area.top, SRCCOPY);
+		SelectObject(buffer, previous);
+	}
+	else
+	{
+		paint(target);
+	}
+	if (bitmap)
+		DeleteObject(bitmap);
+	if (buffer)
+		DeleteDC(buffer);
 }
 
 class RDActiveXModule final : public ATL::CAtlModuleT<RDActiveXModule>
@@ -449,7 +493,7 @@ HWND RDApplication::addButton(RDControlId id, UINT label, int x, int y, int widt
 		pixels(x), pixels(y), pixels(width), pixels(height),
 		m_window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), m_instance, nullptr);
 	if (button)
-		SetWindowSubclass(button, ButtonHover, 1, 0);
+		SetWindowSubclass(button, ButtonHover, BUTTON_SUBCLASS_ID, 0);
 	return button;
 }
 
@@ -1981,9 +2025,9 @@ void RDApplication::drawRelayRow(const DRAWITEMSTRUCT &item) const
 void RDApplication::drawButton(const DRAWITEMSTRUCT &item) const
 {
 	const auto id = static_cast<RDControlId>(item.CtlID);
-	POINT mouse{};
-	GetCursorPos(&mouse);
-	const bool over = WindowFromPoint(mouse) == item.hwndItem;
+	DWORD_PTR hot = 0;
+	GetWindowSubclass(item.hwndItem, ButtonHover, BUTTON_SUBCLASS_ID, &hot);
+	const bool over = hot != 0;
 	const bool pressed = (item.itemState & ODS_SELECTED) != 0;
 	const bool disabled = (item.itemState & ODS_DISABLED) != 0;
 	const bool focused = (item.itemState & ODS_FOCUS) != 0 && (item.itemState & ODS_NOFOCUSRECT) == 0;
@@ -2028,26 +2072,13 @@ void RDApplication::paint() const
 	HDC target = BeginPaint(m_window, &paint);
 	RECT rectangle{};
 	GetClientRect(m_window, &rectangle);
-	HDC buffer = CreateCompatibleDC(target);
-	HBITMAP bitmap = CreateCompatibleBitmap(target, rectangle.right, rectangle.bottom);
-	const bool buffered = buffer && bitmap;
-	HGDIOBJ previous = buffered ? SelectObject(buffer, bitmap) : nullptr;
-	{
-		Gdiplus::Graphics graphics(buffered ? buffer : target);
+	PaintBuffered(target, rectangle, [this](HDC device) {
+		Gdiplus::Graphics graphics(device);
 		graphics.Clear(ui::paper);
 		ConfigureDrawing(graphics, m_scale);
 		drawFooter(graphics);
 		drawForm(graphics);
-	}
-	if (buffered)
-	{
-		BitBlt(target, 0, 0, rectangle.right, rectangle.bottom, buffer, 0, 0, SRCCOPY);
-		SelectObject(buffer, previous);
-	}
-	if (bitmap)
-		DeleteObject(bitmap);
-	if (buffer)
-		DeleteDC(buffer);
+	});
 	EndPaint(m_window, &paint);
 }
 
@@ -2076,11 +2107,18 @@ LRESULT CALLBACK RDApplication::WindowProcedure(HWND window, UINT message, WPARA
 		}
 		return DefWindowProcW(window, message, wParam, lParam);
 	case WM_DRAWITEM:
+	{
+		const auto &item = *reinterpret_cast<const DRAWITEMSTRUCT *>(lParam);
 		if (wParam == RelayPresetId)
-			application->drawRelayRow(*reinterpret_cast<const DRAWITEMSTRUCT *>(lParam));
+			application->drawRelayRow(item);
 		else
-			application->drawButton(*reinterpret_cast<const DRAWITEMSTRUCT *>(lParam));
+			PaintBuffered(item.hDC, item.rcItem, [&](HDC device) {
+				auto bufferedItem = item;
+				bufferedItem.hDC = device;
+				application->drawButton(bufferedItem);
+			});
 		return TRUE;
+	}
 	case WM_TIMER:
 		if (wParam == RELAY_CHECK_TIMER)
 			application->pollRelayChecks();
