@@ -8,24 +8,43 @@ import (
 )
 
 type fileStream struct {
-	sender   *endpoint
-	receiver *endpoint
-	ready    chan struct{}
+	sender      *endpoint
+	receiver    *endpoint
+	senderKey   int64
+	receiverKey int64
+	ready       chan struct{}
 }
 
 // All share and file endpoint changes are protected by relay.mu.
-func (s *share) hasViewer() bool {
+func (s *share) canAttachFile(keyID int64) bool {
 	for _, t := range s.tunnels {
-		if t.host != nil && t.reason == "" {
+		if t.host != nil && t.reason == "" && (s.keyID == keyID || t.viewerKey == keyID) {
 			return true
 		}
 	}
 	return false
 }
 
-func (s *share) detachFiles() []*endpoint {
+func (s *share) detachIdleFiles(viewerKey int64) []*endpoint {
+	if s.canAttachFile(viewerKey) {
+		return nil
+	}
+	hasViewer := s.canAttachFile(s.keyID)
+	return s.detachFiles(func(stream *fileStream) bool {
+		return !hasViewer || stream.senderKey == viewerKey || stream.receiverKey == viewerKey
+	})
+}
+
+func (s *share) detachFiles(matches func(*fileStream) bool) []*endpoint {
 	var peers []*endpoint
-	for _, stream := range s.files {
+	for token, stream := range s.files {
+		if !matches(stream) {
+			continue
+		}
+		delete(s.files, token)
+		if stream.sender == nil || stream.receiver == nil {
+			close(stream.ready)
+		}
 		if stream.sender != nil {
 			peers = append(peers, stream.sender)
 		}
@@ -33,7 +52,6 @@ func (s *share) detachFiles() []*endpoint {
 			peers = append(peers, stream.receiver)
 		}
 	}
-	clear(s.files)
 	return peers
 }
 
@@ -59,8 +77,8 @@ func (r *relay) attachFile(peer *endpoint, key, code, token, role string) bool {
 		reportAuthError(peer, err)
 		return false
 	}
-	s := r.shares[pairIndex(keyID, code)]
-	if s == nil || !s.hasViewer() {
+	s := r.shares[code]
+	if s == nil || !s.canAttachFile(keyID) {
 		r.mu.Unlock()
 		peer.write("ERR code")
 		return false
@@ -80,8 +98,10 @@ func (r *relay) attachFile(peer *endpoint, key, code, token, role string) bool {
 		s.files[token] = stream
 	}
 	slot := &stream.receiver
+	slotKey := &stream.receiverKey
 	if role == "SEND" {
 		slot = &stream.sender
+		slotKey = &stream.senderKey
 	}
 	if *slot != nil {
 		r.mu.Unlock()
@@ -89,6 +109,7 @@ func (r *relay) attachFile(peer *endpoint, key, code, token, role string) bool {
 		return false
 	}
 	*slot = peer
+	*slotKey = keyID
 	if !first {
 		close(stream.ready)
 	}
@@ -112,13 +133,15 @@ func (r *relay) forwardFile(s *share, token string, stream *fileStream, first *e
 
 	r.mu.Lock()
 	sender, receiver := stream.sender, stream.receiver
-	live := r.shares[s.index] == s && s.files[token] == stream
+	live := r.shares[s.code] == s && s.files[token] == stream
 	if sender == nil || receiver == nil {
 		if s.files[token] == stream {
 			delete(s.files, token)
 		}
 		r.mu.Unlock()
-		first.write("ERR timeout")
+		if live {
+			first.write("ERR timeout")
+		}
 		return
 	}
 	r.mu.Unlock()

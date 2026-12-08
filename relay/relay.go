@@ -11,7 +11,6 @@ import (
 	"log"
 	"math/big"
 	"net"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -60,7 +59,7 @@ func (e *endpoint) abort() {
 
 type share struct {
 	id         string
-	index      string
+	code       string
 	keyID      int64
 	host       string
 	invitation string
@@ -77,6 +76,7 @@ type tunnel struct {
 	token     string
 	share     *share
 	viewer    *endpoint
+	viewerKey int64
 	host      *endpoint
 	attached  chan struct{}
 	startedAt string
@@ -101,10 +101,6 @@ type relay struct {
 func newRelay(db *store) *relay {
 	return &relay{store: db, shares: make(map[string]*share), offers: make(map[string]*tunnel),
 		attempts: make(map[string]attemptWindow)}
-}
-
-func pairIndex(keyID int64, code string) string {
-	return strconv.FormatInt(keyID, 10) + ":" + code
 }
 
 func (r *relay) serve(listener net.Listener) error {
@@ -179,28 +175,26 @@ func (r *relay) register(peer *endpoint, key, hostField, invitationField string,
 		reportAuthError(peer, err)
 		return
 	}
-	var code string
 	for tries := 0; tries < 10; tries++ {
 		number, randomErr := rand.Int(rand.Reader, big.NewInt(100000000))
 		if randomErr != nil {
 			break
 		}
 		candidate := fmt.Sprintf("%08d", number.Int64())
-		index := pairIndex(registered.keyID, candidate)
-		if r.shares[index] == nil {
-			code, registered.index = candidate, index
-			r.shares[index] = registered
+		if r.shares[candidate] == nil {
+			registered.code = candidate
+			r.shares[candidate] = registered
 			break
 		}
 	}
 	r.mu.Unlock()
-	if code == "" {
+	if registered.code == "" {
 		registered.writeMu.Unlock()
 		peer.write("ERR unavailable")
 		return
 	}
 	defer r.stopShare(registered, "host_stopped")
-	err = peer.write("OK " + code)
+	err = peer.write("OK " + registered.code)
 	registered.writeMu.Unlock()
 	if err != nil {
 		return
@@ -247,7 +241,7 @@ func (r *relay) join(peer *endpoint, key, code string, negotiate, preferKCP bool
 		reportAuthError(peer, err)
 		return
 	}
-	registered := r.shares[pairIndex(keyID, code)]
+	registered := r.shares[code]
 	if registered == nil {
 		r.mu.Unlock()
 		peer.write("ERR code")
@@ -281,7 +275,7 @@ func (r *relay) join(peer *endpoint, key, code string, negotiate, preferKCP bool
 			return
 		}
 	}
-	current := &tunnel{id: id, token: token, share: registered, viewer: peer,
+	current := &tunnel{id: id, token: token, share: registered, viewer: peer, viewerKey: keyID,
 		attached: make(chan struct{}), startedAt: timestamp()}
 	r.offers[token], registered.tunnels[id] = current, current
 	r.mu.Unlock()
@@ -357,7 +351,9 @@ func (r *relay) attach(peer *endpoint, token string) bool {
 	}
 	if peer.write("OK") != nil {
 		r.mu.Lock()
-		current.reason = "host_attach_failed"
+		if current.reason == "" {
+			current.reason = "host_attach_failed"
+		}
 		r.mu.Unlock()
 	}
 	close(current.attached)
@@ -406,10 +402,7 @@ func (r *relay) finishTunnel(t *tunnel) {
 	delete(r.offers, t.token)
 	delete(t.share.tunnels, t.id)
 	host, reason := t.host, t.reason
-	var filePeers []*endpoint
-	if !t.share.hasViewer() {
-		filePeers = t.share.detachFiles()
-	}
+	filePeers := t.share.detachIdleFiles(t.viewerKey)
 	r.mu.Unlock()
 	closePeers(filePeers)
 	if host == nil {
@@ -426,23 +419,27 @@ func (r *relay) finishTunnel(t *tunnel) {
 }
 
 func (r *relay) detachShareLocked(s *share, reason string) []*endpoint {
-	if r.shares[s.index] != s {
+	if r.shares[s.code] != s {
 		return nil
 	}
-	delete(r.shares, s.index)
+	delete(r.shares, s.code)
 	peers := []*endpoint{s.control}
-	peers = append(peers, s.detachFiles()...)
+	peers = append(peers, s.detachFiles(func(*fileStream) bool { return true })...)
 	for _, t := range s.tunnels {
-		delete(r.offers, t.token)
-		t.reason = reason
-		peers = append(peers, t.viewer)
-		if t.host != nil {
-			peers = append(peers, t.host)
-		} else {
-			close(t.attached)
-		}
+		peers = append(peers, r.detachTunnelLocked(t, reason)...)
 	}
 	return peers
+}
+
+func (r *relay) detachTunnelLocked(t *tunnel, reason string) []*endpoint {
+	delete(r.offers, t.token)
+	delete(t.share.tunnels, t.id)
+	t.reason = reason
+	if t.host != nil {
+		return []*endpoint{t.viewer, t.host}
+	}
+	close(t.attached)
+	return []*endpoint{t.viewer}
 }
 
 func closePeers(peers []*endpoint) {
@@ -482,7 +479,14 @@ func (r *relay) revoke(id int64) error {
 	for _, s := range r.shares {
 		if s.keyID == id {
 			peers = append(peers, r.detachShareLocked(s, "key_revoked")...)
+			continue
 		}
+		for _, t := range s.tunnels {
+			if t.viewerKey == id {
+				peers = append(peers, r.detachTunnelLocked(t, "key_revoked")...)
+			}
+		}
+		peers = append(peers, s.detachIdleFiles(id)...)
 	}
 	r.mu.Unlock()
 	closePeers(peers)
