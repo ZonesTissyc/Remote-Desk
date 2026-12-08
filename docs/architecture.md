@@ -4,12 +4,12 @@
 
 | 部分 | 主要实现 | 职责 |
 | --- | --- | --- |
-| 主控端 | `desktop/src/main.cpp`、`screen.cpp`、`connection.cpp` | Win32 配对界面、RDP Viewer 容器、本地回环监听、TLS 中继 |
+| 主控端 | `desktop/src/app/main.cpp`、`desktop/src/session/screen.cpp`、`desktop/src/transport/connection.cpp` | Win32 配对界面、RDP Viewer 容器、本地回环监听、TLS 中继 |
 | 被控端 | 同一套桌面源码，通过 `REMOTE_DESK_HOST` 构建角色 | 桌面共享、连接登记、按实际监听地址接入 RDP、分配键鼠权限 |
 | Go 中转 | `relay.go`、`main.go` | TLS 接入、Key 校验、配对码路由、独立隧道和字节计数 |
 | Web 后台 | `web/src/App.vue`、`admin.go`、`store.go` | 浏览器管理界面、HTTPS API、Key 和用量持久化 |
 
-`relaystream.cpp` 管理 Windows TCP 和 Schannel TLS 流，`kcpsocket.cpp` 负责 KCP 的 UDP 收发。`preferences.cpp` 管理两种桌面角色各自的设置，API Key 通过 DPAPI 保存。`strings.rc` 保存主要 UI 文案。
+`desktop/src/transport/relaystream.cpp` 管理 Windows TCP 和 Schannel TLS 流，同目录的 `kcpsocket.cpp` 负责 KCP 的 UDP 收发。`desktop/src/app/preferences.cpp` 管理两种桌面角色各自的设置，API Key 通过 DPAPI 保存。`desktop/src/ui/strings.rc` 保存主要 UI 文案。
 
 ## 连接流程
 
@@ -18,13 +18,13 @@ sequenceDiagram
     participant C as 主控端
     participant G as Go 中转
     participant S as 被控端
-    S->>S: 用户点击允许控制，开启桌面共享
+    S->>S: 用户点击「开启共享」
     S->>G: TLS REGISTER，携带 Key、主机名和 invitation
     G-->>S: OK，返回 8 位配对码
     loop 共享在线
         S->>G: PING
     end
-    C->>G: TLS JOIN，携带同一 Key 和配对码
+    C->>G: TLS JOIN，携带主控的 API Key 和配对码
     G-->>S: OFFER，一次性接入凭证
     S->>S: 接到 invitation 内的本机 IPv4 监听口
     S->>G: 新建 TLS ATTACH 连接
@@ -80,7 +80,7 @@ OK <invitation-base64url>
 
 支持桌面直送的被控端会通告该能力。主控窗口收到拖入文件后发送桌面保存请求，被控用户确认后，接收端在当前用户的桌面保存文件。
 
-接收方确认后，双方建立独立 TCP/TLS 连接，发送 `RD1 FILE <api-key> <pair-code> <transfer-token> <SEND|RECV>`。随机传输凭证通过 RDP 虚拟通道传递，与当前共享一起使用。中转验证正在连接的共享，将相反方向的端点配对，并在共享关闭或 Key 撤销时结束传输。文件字节由这条独立连接转发。
+接收方确认后，双方建立独立 TCP/TLS 连接，发送 `RD1 FILE <api-key> <pair-code> <transfer-token> <SEND|RECV>`。随机传输凭证通过 RDP 虚拟通道传递，与当前共享一起使用。中转核对各端的 API Key 属于登记被控端或已接入的主控，将同一凭证的相反方向端点配对。共享关闭或相关 Key 撤销时，中转结束受影响的文件传输。
 
 接收端根据 SHA-256 标识保存在目的目录的临时文件，向发送端报告已写入的偏移。接收完毕后校验整文件并移动到目标路径。中断后可在重新配对的会话中重新发送同一文件并选择原目录，继续写入临时文件。
 
@@ -95,7 +95,7 @@ KCP 上的握手结束后，TLS 内每条数据帧使用两字节大端长度。
 ### 凭证和配对
 
 - API Key 由 32 字节随机数编码后加 `rd_` 前缀，数据库保存其 SHA-256 哈希。
-- 配对表索引由 Key ID 和配对码共同组成。同码只在相应 Key 范围内查找。
+- 配对码在同一中转的在线共享中唯一。两端的 API Key 独立鉴权，主控用配对码查找共享。
 - 配对码是 8 位十进制数，可能包含前导零，使用字符串处理。
 - OFFER 凭证由 24 字节随机数生成。中转从待接入表取出后即移除，重复 ATTACH 会失败。
 - 每次共享最多 8 条正在配对或已接入的主控隧道，RDP invitation 也设置了 8 人上限。

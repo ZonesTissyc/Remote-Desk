@@ -4,7 +4,7 @@
 
 ## 已确认的原因
 
-`desktop/src/relaystream.cpp` 中的主动连接和接收连接此前均使用默认 TCP 选项。Windows 默认启用 Nagle 小包合并，存在尚未确认的数据时，小消息可能被暂存。接收端延迟 ACK 与它共同作用，会使连续小写入出现额外等待。
+`desktop/src/transport/relaystream.cpp` 中的主动连接和接收连接此前均使用默认 TCP 选项。Windows 默认启用 Nagle 小包合并，存在尚未确认的数据时，小消息可能被暂存。接收端延迟 ACK 与它共同作用，会使连续小写入出现额外等待。
 
 当前链路中，Windows 的 TLS 数据连接、被控端接入本机 RDP 的连接、主控端接入本机 Viewer 的连接都经过 `RDSocket`。拖动时的连续鼠标输入和部分 RDP 数据会以较小的消息通过这些连接。
 

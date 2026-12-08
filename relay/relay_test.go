@@ -65,7 +65,7 @@ func TestTwoViewersAndRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, anotherToken, err := db.newKey("Group B")
+	viewerKey, anotherToken, err := db.newKey("Controller")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,12 +83,12 @@ func TestTwoViewersAndRevocation(t *testing.T) {
 	owner.send(fmt.Sprintf("RD1 REGISTER %s %s %s\n", token, host, invitation))
 	code := owner.line("OK ")
 	outsider := dialTestPeer(t, address)
-	outsider.send(fmt.Sprintf("RD1 JOIN %s %s\n", anotherToken, code))
-	outsider.line("ERR code")
+	outsider.send(fmt.Sprintf("RD1 JOIN invalid-key %s\n", code))
+	outsider.line("ERR key")
 
-	join := func() (testPeer, testPeer) {
+	join := func(key string) (testPeer, testPeer) {
 		viewer := dialTestPeer(t, address)
-		viewer.send(fmt.Sprintf("RD1 JOIN %s %s\n", token, code))
+		viewer.send(fmt.Sprintf("RD1 JOIN %s %s\n", key, code))
 		offer := owner.line("OFFER ")
 		hostTunnel := dialTestPeer(t, address)
 		hostTunnel.send("RD1 ATTACH " + offer + "\n")
@@ -102,13 +102,29 @@ func TestTwoViewersAndRevocation(t *testing.T) {
 		return viewer, hostTunnel
 	}
 
-	first, firstHost := join()
-	second, secondHost := join()
+	first, firstHost := join(anotherToken)
+	second, secondHost := join(token)
 	first.send("keyboard")
 	firstHost.data("keyboard")
 	secondHost.send("desktop")
 	second.data("desktop")
-	first.Conn.Close()
+	pending := dialTestPeer(t, address)
+	pending.send(fmt.Sprintf("RD1 JOIN %s %s\n", anotherToken, code))
+	pendingOffer := owner.line("OFFER ")
+	if err := gateway.revoke(viewerKey.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, peer := range []testPeer{first, firstHost, pending} {
+		if _, err := peer.reader.ReadByte(); err != io.EOF {
+			t.Fatalf("controller key revocation should close its connections; got %v", err)
+		}
+	}
+	stale := dialTestPeer(t, address)
+	stale.send("RD1 ATTACH " + pendingOffer + "\n")
+	stale.line("ERR offer")
+	rejected := dialTestPeer(t, address)
+	rejected.send(fmt.Sprintf("RD1 JOIN %s %s\n", anotherToken, code))
+	rejected.line("ERR key")
 	second.send("mouse")
 	secondHost.data("mouse")
 
@@ -152,11 +168,15 @@ func TestIndependentFileStream(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.db.Close() })
-	key, token, err := db.newKey("File test")
+	_, token, err := db.newKey("Host")
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, outsiderKey, err := db.newKey("Other group")
+	other, viewerKey, err := db.newKey("Controller")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, outsiderKey, err := db.newKey("Unconnected")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +200,7 @@ func TestIndependentFileStream(t *testing.T) {
 	early.line("ERR code")
 
 	viewer := dialTestPeer(t, address)
-	viewer.send("RD1 JOIN " + token + " " + code + "\n")
+	viewer.send("RD1 JOIN " + viewerKey + " " + code + "\n")
 	host := dialTestPeer(t, address)
 	host.send("RD1 ATTACH " + control.line("OFFER ") + "\n")
 	host.line("OK")
@@ -190,13 +210,13 @@ func TestIndependentFileStream(t *testing.T) {
 	outsider.send(fileCommand(outsiderKey, "RECV"))
 	outsider.line("ERR code")
 	receiver := dialTestPeer(t, address)
-	receiver.send(fileCommand(token, "RECV"))
+	receiver.send(fileCommand(viewerKey, "RECV"))
 	sender := dialTestPeer(t, address)
 	sender.send(fileCommand(token, "SEND"))
 	sender.line("OK")
 	receiver.line("OK")
 	replay := dialTestPeer(t, address)
-	replay.send(fileCommand(token, "RECV"))
+	replay.send(fileCommand(viewerKey, "RECV"))
 	replay.line("ERR role")
 	receiver.send("OFFSET 5\n")
 	sender.line("OFFSET 5")
@@ -205,7 +225,14 @@ func TestIndependentFileStream(t *testing.T) {
 	viewer.send("keyboard")
 	host.data("keyboard")
 
-	if err := gateway.revoke(key.ID); err != nil {
+	otherViewer := dialTestPeer(t, address)
+	otherViewer.send("RD1 JOIN " + token + " " + code + "\n")
+	otherHost := dialTestPeer(t, address)
+	otherHost.send("RD1 ATTACH " + control.line("OFFER ") + "\n")
+	otherHost.line("OK")
+	otherViewer.line("OK ")
+
+	if err := gateway.revoke(other.ID); err != nil {
 		t.Fatal(err)
 	}
 	for _, side := range []testPeer{sender, receiver} {
@@ -213,6 +240,8 @@ func TestIndependentFileStream(t *testing.T) {
 			t.Fatalf("file stream stayed open after key revocation: %v", err)
 		}
 	}
+	otherViewer.send("still-connected")
+	otherHost.data("still-connected")
 }
 
 func TestTransportSwitch(t *testing.T) {

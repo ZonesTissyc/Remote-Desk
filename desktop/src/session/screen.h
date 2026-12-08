@@ -35,6 +35,7 @@ public:
 	void stop();
 	void setSessionReceiver(RDSessionMessage receiver);
 	bool sendSessionMessage(std::wstring_view message) const;
+	bool getSharedRect(RECT &rect) const;
 
 private:
 	RDScreenHost(const RDScreenHost &) = delete;
@@ -59,7 +60,7 @@ public:
 	RDScreenViewer() = default;
 	~RDScreenViewer();
 	HRESULT open(HWND parent, HINSTANCE instance, const std::wstring &title, const std::wstring &invitation,
-		const std::wstring &connectionInfo);
+		const std::wstring &connectionInfo, bool visible);
 	void setConnectionInfo(const std::wstring &connectionInfo);
 	void setFullscreenStatus(const std::wstring &protocol, std::function<unsigned long()> readLatency);
 	bool handleShortcut(const MSG &message);
@@ -76,12 +77,21 @@ private:
 	RDScreenViewer &operator=(const RDScreenViewer &) = delete;
 	static LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
 	static LRESULT CALLBACK BannerProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
+	static LRESULT CALLBACK CursorHook(int code, WPARAM wParam, LPARAM lParam);
+	static LRESULT CALLBACK CursorProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam,
+		UINT_PTR id, DWORD_PTR data);
+	static BOOL CALLBACK InstallCursorHandler(HWND window, LPARAM data);
+	static RDScreenViewer *viewerForCursor(HWND window);
+	static bool handleCursor(HWND window, bool onlyCached);
 	bool createFullscreenBanner(HINSTANCE instance);
 	void layout();
 	void toggleFullscreen();
 	int fullscreenBannerWidth(int clientWidth) const;
 	void layoutFullscreenBanner(int clientWidth);
 	void updateFullscreenBanner();
+	void updateCursor(double scale);
+	bool applyScaledCursor(HWND window, bool onlyCached);
+	void releaseScaledCursor();
 
 	HWND m_frame = nullptr;
 	HWND m_info = nullptr;
@@ -105,6 +115,12 @@ private:
 	std::wstring m_protocol;
 	std::function<unsigned long()> m_readLatency;
 	SIZE m_remoteSize{};
+	double m_cursorScale = 1.0;
+	double m_appliedCursorScale = 1.0;
+	HWND m_cursorWindow = nullptr;
+	HCURSOR m_sourceCursor = nullptr;
+	HCURSOR m_scaledCursor = nullptr;
+	std::vector<std::pair<DWORD, HHOOK>> m_cursorHooks;
 	WINDOWPLACEMENT m_windowPlacement{sizeof(WINDOWPLACEMENT)};
 	LONG_PTR m_windowStyle = 0;
 	bool m_wasTopmost = false;
