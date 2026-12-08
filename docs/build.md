@@ -96,7 +96,7 @@ if ($betaKey -cnotmatch '^rd_[A-Za-z0-9_-]{43}$') { throw '公测 API Key 格式
 Remove-Variable betaKey
 cmake --build desktop/build/x64 --config Release --target RemoteDeskPublicBeta RemoteDeskHostPublicBeta
 $release = 'desktop/build/x64/Release'
-Compress-Archive -LiteralPath "$release/RemoteDesk-公测.exe", "$release/RemoteDeskHost-公测.exe" `
+Compress-Archive -LiteralPath "$release/RemoteDesk-主控端-公测.exe", "$release/RemoteDesk-被控端-公测.exe" `
     -DestinationPath "$release/RemoteDesk-x64-公测.zip" -Force
 ```
 

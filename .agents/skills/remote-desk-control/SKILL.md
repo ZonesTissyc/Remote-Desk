@@ -9,7 +9,7 @@ description: 通过 RemoteDesk 主控 CLI 操作用户授权共享的 Windows �
 
 ## 准备和会话
 
-- 使用用户指定的主控程序，或在本项目查找 `desktop/build/x64/Release/RemoteDesk.exe`。公测版同样提供 CLI，文件名为 `RemoteDesk-公测.exe`。在 PowerShell 用 `& $exe --help | Out-Host` 核对当前版本支持的命令。`$exe` 应是已解析的程序路径。
+- 使用用户指定的主控程序，或在本项目查找 `desktop/build/x64/Release/RemoteDesk.exe`。公测版同样提供 CLI，文件名为 `RemoteDesk-主控端-公测.exe`。在 PowerShell 用 `& $exe --help | Out-Host` 核对当前版本支持的命令。`$exe` 应是已解析的程序路径。
 - 用 `config show` 读取当前用户的中转配置和 `hasApiKey`。需要排查连通或鉴权时运行 `config test`。用户要求更换配置时用 `config set --relay HOST:PORT --key-stdin [--fingerprint SHA256] [--transport auto|tcp|kcp]`。从标准输入提供属于该中转的 Key。配对码和 Key 只用于本次授权操作，报告结果时省略它们。用 `config direct on` 或 `config direct off` 设置后续会话的直连尝试。
 - `connect PAIRING_CODE` 返回 JSON。保存返回的 `session`，后续使用 `status SESSION` 查会话状态、`canControl`、`remoteActions`、`remoteExecution` 和 `route`。配对失败时核对目标、配对码和中转设置。
 - `connect` 启动独立的后台主控。已开启的 GUI 主控可能持有键鼠控制权。遇到只读会话时，请操作者按正常流程移交或释放控制权。任务结束时，对本次新建的会话执行 `disconnect SESSION`，用户要求保留会话时例外。
