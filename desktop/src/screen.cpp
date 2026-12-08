@@ -827,7 +827,7 @@ void RDScreenViewer::layout()
 		const int availableHeight = std::max(0, height - top);
 		int viewWidth = width;
 		int viewHeight = availableHeight;
-		if (m_fullscreen && m_remoteSize.cx > 0 && m_remoteSize.cy > 0 && viewWidth > 0 && viewHeight > 0)
+		if (m_remoteSize.cx > 0 && m_remoteSize.cy > 0 && viewWidth > 0 && viewHeight > 0)
 		{
 			if (static_cast<long long>(viewWidth) * m_remoteSize.cy > static_cast<long long>(viewHeight) * m_remoteSize.cx)
 				viewWidth = std::max(1, MulDiv(viewHeight, m_remoteSize.cx, m_remoteSize.cy));
@@ -944,15 +944,21 @@ LRESULT CALLBACK RDScreenViewer::WindowProcedure(HWND window, UINT message, WPAR
 		if (size.cx > 0 && size.cy > 0 && (size.cx != viewer->m_remoteSize.cx || size.cy != viewer->m_remoteSize.cy))
 		{
 			viewer->m_remoteSize = size;
-			if (viewer->m_fullscreen)
-				viewer->layout();
+			viewer->layout();
 		}
 		return 0;
 	}
-	if (viewer && viewer->m_fullscreen && message == WM_ERASEBKGND)
+	if (viewer && message == WM_ERASEBKGND)
 	{
 		RECT area{};
 		GetClientRect(window, &area);
+		if (!viewer->m_fullscreen)
+		{
+			const RECT toolbar{area.left, area.top, area.right,
+				std::min(area.bottom, static_cast<LONG>(viewer->m_infoHeight))};
+			FillRect(reinterpret_cast<HDC>(wParam), &toolbar, GetSysColorBrush(COLOR_3DFACE));
+			area.top = toolbar.bottom;
+		}
 		FillRect(reinterpret_cast<HDC>(wParam), &area, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
 		return 1;
 	}
