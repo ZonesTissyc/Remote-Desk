@@ -43,7 +43,7 @@ constexpr wchar_t APP_CLASS[] = L"RemoteDesk.Pairing";
 #endif // REMOTE_DESK_HOST
 
 constexpr int WINDOW_WIDTH = 610;
-constexpr int WINDOW_HEIGHT = 292;
+constexpr int HOME_HEIGHT = IS_HOST ? 354 : 284;
 constexpr int BASIC_SETTINGS_HEIGHT = 370;
 constexpr int SETTINGS_HEIGHT = IS_HOST ? 434 : 494;
 constexpr int FORM_X = 28;
@@ -51,26 +51,33 @@ constexpr int FORM_WIDTH = WINDOW_WIDTH - 2 * FORM_X;
 constexpr int FIELD_HEIGHT = 38;
 constexpr int ACTION_WIDTH = 104;
 constexpr int ACTION_X = WINDOW_WIDTH - FORM_X - ACTION_WIDTH;
-constexpr int CODE_WIDTH = FORM_WIDTH - ACTION_WIDTH - 12;
-constexpr int CODE_Y = 126;
+constexpr int PAIR_CODE_WIDTH = 224;
+constexpr int PAIR_CODE_Y = 110;
+constexpr int PAIR_CODE_HEIGHT = 64;
+constexpr int PAIR_ACTION_X = FORM_X + PAIR_CODE_WIDTH + 12;
+constexpr int PAIR_ACTION_Y = PAIR_CODE_Y + 12;
 constexpr int PRESET_Y = 81;
 constexpr int PRESET_HEIGHT = 34;
 constexpr int ADDRESS_Y = 151;
 constexpr int KEY_Y = 221;
 constexpr int FINGERPRINT_Y = 291;
 constexpr int TRANSPORT_Y = 359;
-constexpr int FOOTER_Y = 236;
-constexpr int FOOTER_BUTTON_Y = 247;
+constexpr int FOOTER_HEIGHT = 56;
+constexpr int FOOTER_BUTTON_INSET = 45;
 constexpr int FOOTER_BUTTON_HEIGHT = 34;
-constexpr int SHARE_ACTION_Y = 174;
+constexpr int SHARE_ACTION_Y = 184;
 constexpr int SHARE_ACTION_HEIGHT = 32;
 constexpr int COPY_WIDTH = 112;
-constexpr int SHARE_ACTION_GAP = 12;
-constexpr int EXECUTION_CHECK_WIDTH = 176;
+constexpr int PERMISSIONS_Y = 250;
+constexpr int PERMISSION_ROW_HEIGHT = 34;
+constexpr int PERMISSION_COLUMNS = 2;
+constexpr int PERMISSION_GAP = 16;
+constexpr int PERMISSION_WIDTH = (FORM_WIDTH - PERMISSION_GAP) / PERMISSION_COLUMNS;
 constexpr size_t CUSTOM_RELAY = rd::RELAY_PRESETS.size();
 constexpr UINT_PTR RELAY_CHECK_TIMER = 1;
 constexpr UINT_PTR FILE_PROGRESS_TIMER = 2;
 constexpr UINT_PTR AUTOMATION_TIMER = 3;
+constexpr UINT_PTR COPY_FEEDBACK_TIMER = 4;
 constexpr UINT SESSION_DATA_EVENT = WM_APP + 9;
 constexpr size_t CLIPBOARD_TEXT_LIMIT = 64 * 1024;
 constexpr size_t COMMAND_LIMIT = 8000;
@@ -109,6 +116,12 @@ std::wstring ReadEdit(HWND edit)
 	std::wstring value(static_cast<size_t>(size) + 1, L'\0');
 	value.resize(static_cast<size_t>(GetWindowTextW(edit, value.data(), size + 1)));
 	return value;
+}
+
+std::wstring FormatPairingCode(std::wstring_view code)
+{
+	return rd::IsPairingCode(code)
+		? std::wstring(code.substr(0, 4)) + L" " + std::wstring(code.substr(4)) : std::wstring(code);
 }
 
 std::wstring Trim(std::wstring value)
@@ -299,6 +312,8 @@ private:
 	bool createControls();
 	HWND addButton(RDControlId id, UINT label, int x, int y, int width, int height);
 	HWND addEdit(RDControlId id, int y, int width, UINT hint, DWORD style = 0);
+	HWND addPairingCode();
+	HWND addPermission(RDControlId id, UINT label, bool checked);
 	void openScreen(bool settings);
 	void layoutScreen();
 	int screenHeight() const;
@@ -370,6 +385,8 @@ private:
 	HWND m_terminalButton = nullptr;
 	HWND m_remoteExecutionCheck = nullptr;
 	HFONT m_editFont = nullptr;
+	HFONT m_codeFont = nullptr;
+	std::vector<HWND> m_permissions;
 	float m_scale = 1;
 	bool m_settingsOpen = false;
 	bool m_advancedOpen = false;
@@ -445,22 +462,56 @@ HWND RDApplication::addEdit(RDControlId id, int y, int width, UINT hint, DWORD s
 	{
 		SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(m_editFont), FALSE);
 		SendMessageW(edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(0, 0));
-		SendMessageW(edit, EM_SETLIMITTEXT, id == PairCodeId ? 64 : 512, 0);
+		SendMessageW(edit, EM_SETLIMITTEXT, 512, 0);
 		if (hint)
 			SendMessageW(edit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(Text(hint).c_str()));
 	}
 	return edit;
 }
 
+HWND RDApplication::addPairingCode()
+{
+	constexpr DWORD style = WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL | ES_CENTER | (IS_HOST ? ES_READONLY : 0);
+	HWND edit = CreateWindowExW(0, L"EDIT", L"", style,
+		pixels(FORM_X + 12), pixels(PAIR_CODE_Y + 10), pixels(PAIR_CODE_WIDTH - 24), pixels(44), m_window,
+		reinterpret_cast<HMENU>(static_cast<INT_PTR>(PairCodeId)), m_instance, nullptr);
+	if (edit)
+	{
+		SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(m_codeFont), FALSE);
+		SendMessageW(edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(0, 0));
+		SendMessageW(edit, EM_SETLIMITTEXT, 64, 0);
+	}
+	return edit;
+}
+
+HWND RDApplication::addPermission(RDControlId id, UINT label, bool checked)
+{
+	const auto index = static_cast<int>(m_permissions.size());
+	const int x = FORM_X + (index % PERMISSION_COLUMNS) * (PERMISSION_WIDTH + PERMISSION_GAP);
+	const int y = PERMISSIONS_Y + (index / PERMISSION_COLUMNS) * PERMISSION_ROW_HEIGHT;
+	HWND control = CreateWindowExW(0, L"BUTTON", Text(label).c_str(), WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX,
+		pixels(x), pixels(y), pixels(PERMISSION_WIDTH), pixels(SHARE_ACTION_HEIGHT), m_window,
+		reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), m_instance, nullptr);
+	if (control)
+	{
+		SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(m_editFont), FALSE);
+		SendMessageW(control, BM_SETCHECK, checked ? BST_CHECKED : BST_UNCHECKED, 0);
+		m_permissions.push_back(control);
+	}
+	return control;
+}
+
 bool RDApplication::createControls()
 {
 	m_editFont = CreateFontW(-pixels(15), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
 		OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
-	m_code = addEdit(PairCodeId, CODE_Y, CODE_WIDTH, IS_HOST ? 0 : RID_CODE_ENTRY, IS_HOST ? ES_READONLY : 0);
-	m_primary = addButton(ConnectButtonId, IS_HOST ? RID_SHARE : RID_CONNECT, ACTION_X, CODE_Y,
-		ACTION_WIDTH, FIELD_HEIGHT);
-	m_settingsButton = addButton(SettingsButtonId, RID_SETTINGS, ACTION_X, FOOTER_BUTTON_Y,
-		ACTION_WIDTH, FOOTER_BUTTON_HEIGHT);
+	m_codeFont = CreateFontW(-pixels(33), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+		OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH, L"Consolas");
+	m_code = addPairingCode();
+	if (IS_HOST)
+		m_copy = addButton(CopyButtonId, RID_COPY, PAIR_ACTION_X, PAIR_ACTION_Y, COPY_WIDTH, 40);
+	m_primary = addButton(ConnectButtonId, IS_HOST ? RID_SHARE : RID_CONNECT,
+		IS_HOST ? ACTION_X : PAIR_ACTION_X, PAIR_ACTION_Y, ACTION_WIDTH, 40);
 	m_relayPreset = CreateWindowExW(0, L"COMBOBOX", nullptr,
 		WS_CHILD | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS,
 		pixels(FORM_X), pixels(PRESET_Y), pixels(FORM_WIDTH - ACTION_WIDTH - 12), pixels(172), m_window,
@@ -479,23 +530,14 @@ bool RDApplication::createControls()
 	m_fingerprint = addEdit(FingerprintId, FINGERPRINT_Y, FORM_WIDTH, RID_TLS_FINGERPRINT_HINT);
 	if (IS_HOST)
 	{
-		m_copy = addButton(CopyButtonId, RID_COPY, FORM_X, SHARE_ACTION_Y, COPY_WIDTH, SHARE_ACTION_HEIGHT);
-		m_remoteExecutionCheck = CreateWindowExW(0, L"BUTTON", Text(RID_ALLOW_REMOTE_EXECUTION).c_str(),
-			WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, pixels(FORM_X), pixels(SHARE_ACTION_Y),
-			pixels(EXECUTION_CHECK_WIDTH), pixels(SHARE_ACTION_HEIGHT), m_window,
-			reinterpret_cast<HMENU>(static_cast<INT_PTR>(AllowRemoteExecutionId)), m_instance, nullptr);
-		if (m_remoteExecutionCheck)
-		{
-			SendMessageW(m_remoteExecutionCheck, WM_SETFONT, reinterpret_cast<WPARAM>(m_editFont), FALSE);
-			SendMessageW(m_remoteExecutionCheck, BM_SETCHECK, m_allowRemoteExecution ? BST_CHECKED : BST_UNCHECKED, 0);
-		}
-		const int toolsX = FORM_X + COPY_WIDTH + EXECUTION_CHECK_WIDTH + 2 * SHARE_ACTION_GAP;
-		m_sessionTools = addButton(SessionToolsButtonId, RID_SESSION_TOOLS, toolsX, SHARE_ACTION_Y,
-			112, SHARE_ACTION_HEIGHT);
+		m_sessionTools = addButton(SessionToolsButtonId, RID_SESSION_TOOLS, ACTION_X, SHARE_ACTION_Y,
+			ACTION_WIDTH, SHARE_ACTION_HEIGHT);
+		m_remoteExecutionCheck = addPermission(AllowRemoteExecutionId, RID_ALLOW_REMOTE_EXECUTION,
+			m_allowRemoteExecution);
 	}
 	else
 	{
-		m_terminalButton = addButton(TerminalButtonId, RID_REMOTE_TERMINAL, FORM_X, SHARE_ACTION_Y,
+		m_terminalButton = addButton(TerminalButtonId, RID_REMOTE_TERMINAL, PAIR_ACTION_X, SHARE_ACTION_Y,
 			150, SHARE_ACTION_HEIGHT);
 		m_transport = CreateWindowExW(0, L"COMBOBOX", nullptr, WS_CHILD | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST,
 			pixels(FORM_X), pixels(TRANSPORT_Y), pixels(FORM_WIDTH), pixels(122), m_window,
@@ -507,10 +549,13 @@ bool RDApplication::createControls()
 				SendMessageW(m_transport, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Text(label).c_str()));
 		}
 	}
-	m_advanced = addButton(AdvancedButtonId, RID_ADVANCED, FORM_X, FOOTER_BUTTON_Y, 112, FOOTER_BUTTON_HEIGHT);
-	m_back = addButton(BackButtonId, RID_BACK, ACTION_X - 91, FOOTER_BUTTON_Y, 80, FOOTER_BUTTON_HEIGHT);
-	m_save = addButton(SaveButtonId, RID_SAVE, ACTION_X, FOOTER_BUTTON_Y, ACTION_WIDTH, FOOTER_BUTTON_HEIGHT);
-	if (!m_editFont || !m_code || !m_primary || !m_settingsButton || !m_address || !m_key || !m_save
+	const int footerButtonY = HOME_HEIGHT - FOOTER_BUTTON_INSET;
+	m_advanced = addButton(AdvancedButtonId, RID_ADVANCED, FORM_X, footerButtonY, 112, FOOTER_BUTTON_HEIGHT);
+	m_back = addButton(BackButtonId, RID_BACK, ACTION_X - 91, footerButtonY, 80, FOOTER_BUTTON_HEIGHT);
+	m_save = addButton(SaveButtonId, RID_SAVE, ACTION_X, footerButtonY, ACTION_WIDTH, FOOTER_BUTTON_HEIGHT);
+	m_settingsButton = addButton(SettingsButtonId, RID_SETTINGS, ACTION_X, footerButtonY,
+		ACTION_WIDTH, FOOTER_BUTTON_HEIGHT);
+	if (!m_editFont || !m_codeFont || !m_code || !m_primary || !m_settingsButton || !m_address || !m_key || !m_save
 		|| !m_back || !m_fingerprint || !m_advanced || !m_relayPreset || !m_testRelay
 		|| (IS_HOST ? !m_copy || !m_sessionTools || !m_remoteExecutionCheck : !m_transport || !m_terminalButton))
 		return false;
@@ -549,14 +594,15 @@ void RDApplication::openScreen(bool settings)
 
 int RDApplication::screenHeight() const
 {
-	if (!m_settingsOpen)
-		return WINDOW_HEIGHT;
-	return m_advancedOpen ? SETTINGS_HEIGHT : BASIC_SETTINGS_HEIGHT;
+	if (m_settingsOpen)
+		return m_advancedOpen ? SETTINGS_HEIGHT : BASIC_SETTINGS_HEIGHT;
+	const int extraRows = m_permissions.empty() ? 0 : (static_cast<int>(m_permissions.size()) - 1) / PERMISSION_COLUMNS;
+	return HOME_HEIGHT + extraRows * PERMISSION_ROW_HEIGHT;
 }
 
 void RDApplication::layoutScreen()
 {
-	for (HWND control : {m_code, m_primary, m_settingsButton})
+	for (HWND control : {m_primary, m_settingsButton})
 		ShowWindow(control, m_settingsOpen ? SW_HIDE : SW_SHOW);
 	for (HWND control : {m_relayPreset, m_testRelay, m_address, m_key, m_advanced, m_save, m_back})
 		ShowWindow(control, m_settingsOpen ? SW_SHOW : SW_HIDE);
@@ -564,15 +610,15 @@ void RDApplication::layoutScreen()
 	if (m_transport)
 		ShowWindow(m_transport, m_advancedOpen ? SW_SHOW : SW_HIDE);
 	SetLabel(m_advanced, m_advancedOpen ? RID_ADVANCED_HIDE : RID_ADVANCED);
-	const int extra = screenHeight() - WINDOW_HEIGHT;
+	const int footerButtonY = screenHeight() - FOOTER_BUTTON_INSET;
 	for (HWND control : {m_settingsButton, m_save})
-		MoveWindow(control, pixels(ACTION_X), pixels(FOOTER_BUTTON_Y + extra),
+		MoveWindow(control, pixels(ACTION_X), pixels(footerButtonY),
 			pixels(ACTION_WIDTH), pixels(FOOTER_BUTTON_HEIGHT), TRUE);
-	MoveWindow(m_back, pixels(ACTION_X - 91), pixels(FOOTER_BUTTON_Y + extra),
+	MoveWindow(m_back, pixels(ACTION_X - 91), pixels(footerButtonY),
 		pixels(80), pixels(FOOTER_BUTTON_HEIGHT), TRUE);
-	MoveWindow(m_advanced, pixels(FORM_X), pixels(FOOTER_BUTTON_Y + extra),
+	MoveWindow(m_advanced, pixels(FORM_X), pixels(footerButtonY),
 		pixels(112), pixels(FOOTER_BUTTON_HEIGHT), TRUE);
-	RECT size{0, 0, pixels(WINDOW_WIDTH), pixels(WINDOW_HEIGHT + extra)};
+	RECT size{0, 0, pixels(WINDOW_WIDTH), pixels(screenHeight())};
 	AdjustWindowRectEx(&size, static_cast<DWORD>(GetWindowLongPtrW(m_window, GWL_STYLE)), FALSE,
 		static_cast<DWORD>(GetWindowLongPtrW(m_window, GWL_EXSTYLE)));
 	RECT position{};
@@ -765,6 +811,8 @@ void RDApplication::primaryAction()
 		showFeedback(Text(RID_ENTER_SETTINGS), true);
 		return;
 	}
+	if (!IS_HOST)
+		SetWindowTextW(m_code, FormatPairingCode(code).c_str());
 	std::wstring invitation;
 	std::wstring listenAddress;
 	unsigned short port = 0;
@@ -795,6 +843,9 @@ void RDApplication::stop()
 	++m_generation;
 	++m_sessionPeer;
 	KillTimer(m_window, FILE_PROGRESS_TIMER);
+	KillTimer(m_window, COPY_FEEDBACK_TIMER);
+	if (m_copy)
+		SetLabel(m_copy, RID_COPY);
 	m_file.reset();
 	m_sessionCode.clear();
 	m_sessionReady = false;
@@ -880,8 +931,8 @@ void RDApplication::receiveTransport(LPARAM lParam)
 	switch (event->m_state)
 	{
 	case rd::RDTransportState::Registered:
-		SetWindowTextW(m_code, event->m_value.c_str());
 		m_sessionCode = event->m_value;
+		SetWindowTextW(m_code, FormatPairingCode(m_sessionCode).c_str());
 		m_active = true;
 		showFeedback(Text(RID_WAITING_VIEWERS));
 		updateButtons();
@@ -984,7 +1035,7 @@ void RDApplication::receiveScreen(WPARAM wParam, LPARAM lParam)
 
 void RDApplication::copyCode()
 {
-	const auto code = ReadEdit(m_code);
+	const auto &code = m_sessionCode;
 	if (code.empty() || !OpenClipboard(m_window))
 		return;
 	const size_t bytes = (code.size() + 1) * sizeof(wchar_t);
@@ -997,7 +1048,8 @@ void RDApplication::copyCode()
 		if (EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, memory))
 		{
 			memory = nullptr;
-			showFeedback(Text(RID_COPIED));
+			SetLabel(m_copy, RID_COPIED);
+			SetTimer(m_window, COPY_FEEDBACK_TIMER, 1400, nullptr);
 		}
 	}
 	if (memory)
@@ -1745,15 +1797,11 @@ void RDApplication::updateButtons()
 	SetLabel(m_primary, label);
 	EnableWindow(m_settingsButton, !m_connection);
 	SendMessageW(m_code, EM_SETREADONLY, IS_HOST || m_connection != nullptr, 0);
+	ShowWindow(m_code, !m_settingsOpen && (!IS_HOST || m_active) ? SW_SHOW : SW_HIDE);
 	if (m_copy)
 		ShowWindow(m_copy, m_active && !m_settingsOpen ? SW_SHOW : SW_HIDE);
-	if (m_remoteExecutionCheck)
-	{
-		const int x = m_active ? FORM_X + COPY_WIDTH + SHARE_ACTION_GAP : FORM_X;
-		SetWindowPos(m_remoteExecutionCheck, nullptr, pixels(x), pixels(SHARE_ACTION_Y),
-			0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);
-		ShowWindow(m_remoteExecutionCheck, m_settingsOpen ? SW_HIDE : SW_SHOW);
-	}
+	for (HWND permission : m_permissions)
+		ShowWindow(permission, m_settingsOpen ? SW_HIDE : SW_SHOW);
 	if (m_sessionTools)
 		ShowWindow(m_sessionTools, m_sessionReady && m_active && !m_settingsOpen ? SW_SHOW : SW_HIDE);
 	if (m_terminalButton)
@@ -1821,16 +1869,18 @@ void RDApplication::drawField(Gdiplus::Graphics &graphics, int y, int width, boo
 void RDApplication::drawFooter(Gdiplus::Graphics &graphics) const
 {
 	Gdiplus::SolidBrush background(ui::footer);
-	const int footerY = FOOTER_Y + screenHeight() - WINDOW_HEIGHT;
-	graphics.FillRectangle(&background, 0, footerY, WINDOW_WIDTH, WINDOW_HEIGHT - FOOTER_Y);
+	const int footerY = screenHeight() - FOOTER_HEIGHT;
+	graphics.FillRectangle(&background, 0, footerY, WINDOW_WIDTH, FOOTER_HEIGHT);
 	ui::stroke(graphics, 0, static_cast<float>(footerY), WINDOW_WIDTH,
 		static_cast<float>(footerY), ui::separator);
 	if (!m_settingsOpen)
 	{
 		const bool configured = !m_settings.m_address.empty();
 		const auto status = configured ? Text(RID_CONFIGURED) + m_settings.m_address : Text(RID_UNCONFIGURED);
-		ui::dot(graphics, FORM_X + 3, 264, 3, configured ? ui::action : Gdiplus::Color(119, 129, 145));
-		ui::text(graphics, status.c_str(), {FORM_X + 13, 250, CODE_WIDTH - 13, 28}, 13, ui::muted);
+		ui::dot(graphics, FORM_X + 3, static_cast<float>(footerY + 28), 3,
+			configured ? ui::action : Gdiplus::Color(119, 129, 145));
+		ui::text(graphics, status.c_str(), {FORM_X + 13, static_cast<float>(footerY + 14),
+			ACTION_X - FORM_X - 25, 28}, 13, ui::muted);
 	}
 }
 
@@ -1856,19 +1906,30 @@ void RDApplication::drawForm(Gdiplus::Graphics &graphics) const
 	else
 	{
 		ui::text(graphics, Text(IS_HOST ? RID_SHARE_HEADING : RID_CONNECT_HEADING).c_str(),
-			{FORM_X, 24, FORM_WIDTH, 40}, 29, ui::ink, true);
+			{FORM_X, 20, FORM_WIDTH, 40}, 29, ui::ink, true);
 		ui::text(graphics, Text(IS_HOST ? RID_SHARE_HINT : RID_CONNECT_HINT).c_str(),
-			{FORM_X, 66, FORM_WIDTH, 25}, 14, ui::muted);
-		ui::text(graphics, Text(RID_CODE).c_str(), {FORM_X, 99, FORM_WIDTH, 22}, 14, ui::ink);
-		drawField(graphics, CODE_Y, CODE_WIDTH, focus == m_code);
+			{FORM_X, 62, FORM_WIDTH, 22}, 14, ui::muted);
+		ui::text(graphics, Text(RID_CODE).c_str(), {FORM_X, 86, FORM_WIDTH, 22}, 14, ui::ink);
+		ui::box(graphics, {FORM_X, PAIR_CODE_Y, PAIR_CODE_WIDTH, PAIR_CODE_HEIGHT}, 6,
+			IS_HOST && !m_active ? ui::paper : ui::white,
+			focus == m_code ? ui::action : ui::line, focus == m_code ? 1.5f : 1.0f);
+		if (IS_HOST)
+		{
+			if (!m_active)
+				ui::text(graphics, Text(RID_CODE_PENDING).c_str(), {FORM_X + 12, PAIR_CODE_Y,
+					PAIR_CODE_WIDTH - 24, PAIR_CODE_HEIGHT}, 15, ui::muted);
+			ui::stroke(graphics, FORM_X, 222, WINDOW_WIDTH - FORM_X, 222, ui::separator);
+			ui::text(graphics, Text(RID_HOST_PERMISSIONS).c_str(), {FORM_X, 229, FORM_WIDTH, 22}, 14, ui::ink, true);
+		}
 	}
 	if (!m_feedback.empty())
 	{
 		const auto foreground = m_feedbackError ? ui::danger : ui::muted;
-		const float x = static_cast<float>(FORM_X);
 		const float y = m_settingsOpen ? static_cast<float>(screenHeight() - 94)
-			: IS_HOST ? 206.0f : 176.0f;
-		ui::text(graphics, m_feedback.c_str(), {x, y, WINDOW_WIDTH - FORM_X - x, 27}, 13, foreground);
+			: SHARE_ACTION_Y + 2.0f;
+		const int width = m_settingsOpen ? FORM_WIDTH : IS_HOST ? ACTION_X - FORM_X - 12
+			: m_remoteActions ? PAIR_CODE_WIDTH : FORM_WIDTH;
+		ui::text(graphics, m_feedback.c_str(), {FORM_X, y, static_cast<float>(width), 27}, 13, foreground);
 	}
 }
 
@@ -1928,7 +1989,7 @@ void RDApplication::drawButton(const DRAWITEMSTRUCT &item) const
 	const bool focused = (item.itemState & ODS_FOCUS) != 0 && (item.itemState & ODS_NOFOCUSRECT) == 0;
 	const float width = static_cast<float>(item.rcItem.right) / m_scale;
 	const float height = static_cast<float>(item.rcItem.bottom) / m_scale;
-	const bool primary = id == ConnectButtonId || id == SaveButtonId;
+	const bool primary = (id == ConnectButtonId && !m_connection) || id == SaveButtonId;
 	const Gdiplus::Color primaryFill = pressed ? Gdiplus::Color(27, 57, 119)
 		: over ? Gdiplus::Color(34, 68, 138) : ui::action;
 	const Gdiplus::Color neutralFill = pressed ? Gdiplus::Color(228, 234, 243)
@@ -2027,6 +2088,11 @@ LRESULT CALLBACK RDApplication::WindowProcedure(HWND window, UINT message, WPARA
 			application->updateFileProgress();
 		else if (wParam == AUTOMATION_TIMER)
 			application->pollAutomation();
+		else if (wParam == COPY_FEEDBACK_TIMER)
+		{
+			KillTimer(window, COPY_FEEDBACK_TIMER);
+			SetLabel(application->m_copy, RID_COPY);
+		}
 		return 0;
 	case WM_CLIPBOARDUPDATE: application->updateClipboard(); return 0;
 	case rd::SESSION_TOOLS: application->showSessionTools(); return 0;
@@ -2045,7 +2111,9 @@ LRESULT CALLBACK RDApplication::WindowProcedure(HWND window, UINT message, WPARA
 	{
 		const HDC dc = reinterpret_cast<HDC>(wParam);
 		SetTextColor(dc, RGB(ui::ink.GetR(), ui::ink.GetG(), ui::ink.GetB()));
-		if (reinterpret_cast<HWND>(lParam) == application->m_remoteExecutionCheck)
+		const auto control = reinterpret_cast<HWND>(lParam);
+		const auto &permissions = application->m_permissions;
+		if (std::find(permissions.begin(), permissions.end(), control) != permissions.end())
 		{
 			const COLORREF paper = RGB(ui::paper.GetR(), ui::paper.GetG(), ui::paper.GetB());
 			SetBkColor(dc, paper);
@@ -2068,6 +2136,8 @@ LRESULT CALLBACK RDApplication::WindowProcedure(HWND window, UINT message, WPARA
 			delete reinterpret_cast<RDSessionEvent *>(queued.lParam);
 		if (application->m_editFont)
 			DeleteObject(application->m_editFont);
+		if (application->m_codeFont)
+			DeleteObject(application->m_codeFont);
 		PostQuitMessage(0);
 		return 0;
 	}
@@ -2118,7 +2188,7 @@ int RDApplication::run(HINSTANCE instance, int showCommand, const std::wstring &
 	if (!RegisterClassExW(&windowClass))
 		return 1;
 	const int width = pixels(WINDOW_WIDTH) + frameWidth;
-	const int height = pixels(WINDOW_HEIGHT) + frameHeight;
+	const int height = pixels(HOME_HEIGHT) + frameHeight;
 	HWND window = CreateWindowExW(extendedStyle, APP_CLASS,
 		Text(IS_HOST ? RID_HOST_TITLE : RID_CONTROLLER_TITLE).c_str(), style,
 		work.left + (work.right - work.left - width) / 2, work.top + (work.bottom - work.top - height) / 2,

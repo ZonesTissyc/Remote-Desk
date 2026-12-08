@@ -18,7 +18,7 @@ sequenceDiagram
     participant C as 主控端
     participant G as Go 中转
     participant S as 被控端
-    S->>S: 用户点击允许控制，开启桌面共享
+    S->>S: 用户点击「开启共享」
     S->>G: TLS REGISTER，携带 Key、主机名和 invitation
     G-->>S: OK，返回 8 位配对码
     loop 共享在线
