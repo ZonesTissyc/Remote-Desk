@@ -77,12 +77,20 @@ private:
 	RDScreenViewer &operator=(const RDScreenViewer &) = delete;
 	static LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
 	static LRESULT CALLBACK BannerProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
+	static LRESULT CALLBACK CursorHook(int code, WPARAM wParam, LPARAM lParam);
+	static LRESULT CALLBACK CursorProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam,
+		UINT_PTR id, DWORD_PTR data);
+	static BOOL CALLBACK InstallCursorHandler(HWND window, LPARAM data);
+	static void handleCursor(HWND window, bool installSubclass);
 	bool createFullscreenBanner(HINSTANCE instance);
 	void layout();
 	void toggleFullscreen();
 	int fullscreenBannerWidth(int clientWidth) const;
 	void layoutFullscreenBanner(int clientWidth);
 	void updateFullscreenBanner();
+	void updateCursor(double scale);
+	void applyScaledCursor();
+	void releaseScaledCursor();
 
 	HWND m_frame = nullptr;
 	HWND m_info = nullptr;
@@ -106,6 +114,11 @@ private:
 	std::wstring m_protocol;
 	std::function<unsigned long()> m_readLatency;
 	SIZE m_remoteSize{};
+	double m_cursorScale = 1.0;
+	double m_appliedCursorScale = 1.0;
+	HCURSOR m_sourceCursor = nullptr;
+	HCURSOR m_scaledCursor = nullptr;
+	std::vector<std::pair<DWORD, HHOOK>> m_cursorHooks;
 	WINDOWPLACEMENT m_windowPlacement{sizeof(WINDOWPLACEMENT)};
 	LONG_PTR m_windowStyle = 0;
 	bool m_wasTopmost = false;
